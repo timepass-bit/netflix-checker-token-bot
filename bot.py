@@ -25,6 +25,7 @@ import urllib3
 from urllib3.exceptions import InsecureRequestWarning
 urllib3.disable_warnings(InsecureRequestWarning)
 from bs4 import BeautifulSoup
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from http.client import RemoteDisconnected
 from requests.exceptions import ConnectionError, RequestException
 from telegram.ext import Updater, CommandHandler, MessageHandler, Filters
@@ -1952,6 +1953,28 @@ def main():
     dp.add_handler(CommandHandler("setcredits", cmd_setcredits))
     dp.add_handler(MessageHandler(Filters.document, handle_document))
     dp.add_handler(MessageHandler(Filters.text & ~Filters.command, handle_text))
+
+    class _Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            return
+
+    def _serve_health():
+        port = int(os.environ.get("PORT", "10000"))
+        HTTPServer(("0.0.0.0", port), _Health).serve_forever()
+
+    threading.Thread(target=_serve_health, daemon=True).start()
+    print("[*] health on port {}".format(os.environ.get("PORT", "10000")))
+
     updater.start_polling()
     updater.idle()
 
