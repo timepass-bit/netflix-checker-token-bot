@@ -131,8 +131,9 @@ MONGO_DB = os.environ.get("MONGO_DB", "netflix_bot").strip()
 USER_MODE = {}
 BULK_LOCK = threading.Lock()
 BULK_RUNNING = False
-BULK_CANCEL = threading.Event()
-BULK_QUEUE = []  # list of (bot, chat_id, bundles, user_id)
+BULK_ACTIVE_USER = None
+BULK_CANCEL_USERS = set()
+BULK_QUEUE = []  # list of [bot, chat_id, bundles, user_id, queue_msg_id]
 _CREDITS_LOCK = threading.Lock()
 _MONGO_CLIENT = None
 _CREDITS_COL = None
@@ -1431,7 +1432,7 @@ def start(update, context):
         "Cookies sent without Single/Bulk are ignored.\n\n"
         "Single Check — one cookie, text result\n"
         "Bulk Check — many cookies / zip, report file\n"
-        "Cancel Bulk — stop active bulk + clear queue\n"
+        "Cancel Bulk — stop only your bulk (running or queued)\n"
         "My Credits — show balance\n"
         "Start — reset mode + show menu\n\n"
         "Admin: Grant / Set Credits / User Credits\n"
@@ -1575,9 +1576,68 @@ def run_single(update, context, data):
     reply_result(status_msg, result, update, context)
 
 
+def _notify_queue_positions():
+    """Rewrite every waiting user's queue message so positions shift (3 -> 2 -> 1)."""
+    with BULK_LOCK:
+        snapshot = list(BULK_QUEUE)
+    for i, item in enumerate(snapshot, 1):
+        if not isinstance(item, (list, tuple)) or len(item) < 5:
+            continue
+        qbot, qchat = item[0], item[1]
+        qmid = item[4]
+        if not qmid:
+            continue
+        try:
+            qbot.edit_message_text(
+                chat_id=qchat,
+                message_id=qmid,
+                text=(
+                    "Bulk queued at position {}.\n"
+                    "This updates when a job ahead finishes.\n"
+                    "/cancel stops only your bulk."
+                ).format(i),
+            )
+        except Exception:
+            pass
+
+
+def _progress_text(done, total, valid, expired, errors, skipped, seconds, cancelled=False, thread_error=None):
+    width = 26
+    if total <= 0:
+        pct = 0
+        filled = 0
+    else:
+        pct = int((100 * done) / total)
+        filled = int((width * done) / total)
+        if done >= total:
+            filled = width
+            pct = 100
+    bar = "[" + ("■" * filled) + ("□" * (width - filled)) + "] {}%".format(pct)
+    lines = [
+        "⏳ Bulk Check Progress",
+        "",
+        bar,
+        "",
+        "📊 Progress: {}/{}".format(done, total),
+        "✅ Valid: {}".format(valid),
+        "❌ Expired: {}".format(expired),
+        "⚠️ Error: {}".format(errors),
+    ]
+    if skipped:
+        lines.append("⏭️ Skipped: {}".format(skipped))
+    lines.append("")
+    lines.append("⏱️ Time Taken: {:.2f}s".format(seconds))
+    if cancelled:
+        lines.append("")
+        lines.append("Cancelled.")
+    if thread_error:
+        lines.append("")
+        lines.append("Thread error: {}".format(thread_error[:400]))
+    return "\n".join(lines)
+
 
 def run_bulk_job(bot, chat_id, bundles, user_id):
-    global BULK_RUNNING
+    global BULK_RUNNING, BULK_ACTIVE_USER
     total = len(bundles)
     working = 0
     expired = 0
@@ -1586,168 +1646,223 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
     blocks = []
     progress_id = None
     cancelled = False
-    BULK_CANCEL.clear()
+    thread_error = None
+    t0 = time.time()
+    next_job = None
+    with BULK_LOCK:
+        BULK_ACTIVE_USER = user_id
+
+    def elapsed():
+        return time.time() - t0
 
     try:
         msg = bot.send_message(
             chat_id=chat_id,
-            text="Bulk 0/{} | OK 0 | EXP 0 | ERR 0\n/cancel to stop · /chk still available.".format(total),
+            text=_progress_text(0, total, 0, 0, 0, 0, 0.0),
         )
         progress_id = msg.message_id
-    except Exception:
+    except Exception as exc:
         progress_id = None
+        print("[!] bulk progress send failed: {}".format(exc))
 
-    def edit_progress(idx):
+    def edit_progress(done, final=False):
         if not progress_id:
             return
         try:
             bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=progress_id,
-                text="Bulk {}/{} | OK {} | EXP {} | ERR {} | SKIP {}\n/cancel to stop · credits apply per cookie.".format(
-                    idx, total, working, expired, errors, skipped
+                text=_progress_text(
+                    done, total, working, expired, errors, skipped, elapsed(),
+                    cancelled=cancelled, thread_error=thread_error,
                 ),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            # "message is not modified" and flood waits must not kill the thread
+            print("[!] bulk progress edit: {}".format(exc))
 
-    idx = 0
-    for idx, cookies in enumerate(bundles, 1):
-        if BULK_CANCEL.is_set():
-            cancelled = True
-            break
-        ok, bal = take_credit(user_id)
-        if not ok:
-            skipped += total - idx + 1
+    try:
+        for idx, cookies in enumerate(bundles, 1):
+            with BULK_LOCK:
+                if user_id in BULK_CANCEL_USERS:
+                    cancelled = True
+                    break
             try:
-                bot.send_message(
-                    chat_id=chat_id,
-                    text="Out of credits at {}/{}. Balance: 0. Remaining cookies skipped.".format(idx - 1, total),
-                )
-            except Exception:
-                pass
-            break
-        try:
-            result = check_single_cookie(cookies)
-            if not result.get("cookies"):
-                result["cookies"] = cookies
-            st = result.get("status")
-            if st == "working":
-                working += 1
-                blocks.append(format_bulk_block(result, source="batch"))
-            elif st == "expired":
-                expired += 1
-            else:
+                ok, bal = take_credit(user_id)
+            except Exception as exc:
                 errors += 1
-        except Exception:
-            errors += 1
-        edit_progress(idx)
+                thread_error = "credit: {}".format(exc)
+                break
+            if not ok:
+                skipped += total - idx + 1
+                try:
+                    bot.send_message(
+                        chat_id=chat_id,
+                        text="Out of credits at {}/{}. Balance: 0. Remaining cookies skipped.".format(idx - 1, total),
+                    )
+                except Exception:
+                    pass
+                break
+            try:
+                result = check_single_cookie(cookies)
+                if not result.get("cookies"):
+                    result["cookies"] = cookies
+                st = result.get("status")
+                if st == "working":
+                    working += 1
+                    blocks.append(format_bulk_block(result, source="batch"))
+                elif st == "expired":
+                    expired += 1
+                else:
+                    errors += 1
+            except Exception as exc:
+                errors += 1
+                thread_error = str(exc)
+                print("[!] bulk cookie error: {}".format(exc))
+            edit_progress(idx)
+    except Exception as exc:
+        thread_error = str(exc)
+        errors += 1
+        print("[!] bulk thread error: {}".format(exc))
 
-    if progress_id:
-        try:
-            suffix = " (cancelled)" if cancelled else ""
-            bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=progress_id,
-                text="Bulk done{} | OK {} | EXP {} | ERR {} | SKIP {}".format(
-                    suffix, working, expired, errors, skipped
-                ),
-            )
-        except Exception:
-            pass
+    taken = elapsed()
+    edit_progress(working + expired + errors, final=True)
 
-    if not blocks:
-        try:
-            bot.send_message(
-                chat_id=chat_id,
-                text="Bulk finished{}. No working cookies.".format(
-                    " (cancelled)" if cancelled else ""
-                ),
-            )
-        except Exception:
-            pass
-    else:
+    if blocks:
         header = (
             "Netflix Bulk Report\n"
             "Working: {} | Expired: {} | Error: {} | Skipped: {}\n"
+            "Time Taken: {:.2f}s\n"
             "Generated: {}\n\n"
         ).format(
             working,
             expired,
             errors,
             skipped,
+            taken,
             datetime.now(timezone.utc).isoformat(),
         )
         body = header + "\n".join(blocks)
-        bio = io.BytesIO(body.encode("utf-8"))
+        body = body.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
+        bio = io.BytesIO(body.encode("utf-8", errors="replace"))
         bio.name = "netflix_bulk_report.txt"
+        caption = "Bulk done. Working cookies only: {}{}.\n⏱️ Time Taken: {:.2f}s".format(
+            working, " (cancelled)" if cancelled else "", taken
+        )
         try:
-            bot.send_document(
-                chat_id=chat_id,
-                document=bio,
-                caption="Bulk done. Working cookies only: {}{}.".format(
-                    working, " (cancelled)" if cancelled else ""
-                ),
-            )
+            bot.send_document(chat_id=chat_id, document=bio, caption=caption)
         except Exception as exc:
+            print("[!] bulk file send: {}".format(exc))
             try:
                 bot.send_message(chat_id=chat_id, text="Bulk finished but file send failed: {}".format(exc))
             except Exception:
                 pass
 
-    with BULK_LOCK:
+    try:
+        with BULK_LOCK:
+            BULK_RUNNING = False
+            BULK_ACTIVE_USER = None
+            BULK_CANCEL_USERS.discard(user_id)
+            if BULK_QUEUE:
+                next_job = BULK_QUEUE.pop(0)
+                BULK_RUNNING = True
+                BULK_ACTIVE_USER = next_job[3]
+    except Exception as exc:
+        print("[!] bulk queue advance failed: {}".format(exc))
         BULK_RUNNING = False
+        BULK_ACTIVE_USER = None
         next_job = None
-        if BULK_QUEUE:
-            next_job = BULK_QUEUE.pop(0)
-        if next_job:
-            BULK_RUNNING = True
-            nbot, nchat, nbundles, nuid = next_job
-            t = threading.Thread(target=run_bulk_job, args=(nbot, nchat, nbundles, nuid))
-            t.daemon = True
-            t.start()
+        BULK_CANCEL_USERS.discard(user_id)
+
+    try:
+        _notify_queue_positions()
+    except Exception as exc:
+        print("[!] queue notify failed: {}".format(exc))
+
+    if next_job:
+        nbot, nchat, nbundles, nuid = next_job[0], next_job[1], next_job[2], next_job[3]
+        nmid = next_job[4] if len(next_job) >= 5 else None
+        started_note = "Queued bulk is starting now ({} cookies).".format(len(nbundles))
+        if nmid:
             try:
-                nbot.send_message(chat_id=nchat, text="Queued bulk is starting now ({} cookies).".format(len(nbundles)))
+                nbot.edit_message_text(chat_id=nchat, message_id=nmid, text=started_note)
+            except Exception:
+                try:
+                    nbot.send_message(chat_id=nchat, text=started_note)
+                except Exception:
+                    pass
+        else:
+            try:
+                nbot.send_message(chat_id=nchat, text=started_note)
             except Exception:
                 pass
+        t = threading.Thread(target=run_bulk_job, args=(nbot, nchat, nbundles, nuid))
+        t.daemon = True
+        t.start()
 
 
 def enqueue_bulk(bot, chat_id, bundles, user_id):
-    global BULK_RUNNING
+    global BULK_RUNNING, BULK_ACTIVE_USER
     with BULK_LOCK:
         if BULK_RUNNING:
-            BULK_QUEUE.append((bot, chat_id, bundles, user_id))
+            item = [bot, chat_id, bundles, user_id, None]
+            BULK_QUEUE.append(item)
             pos = len(BULK_QUEUE)
             try:
-                bot.send_message(
+                m = bot.send_message(
                     chat_id=chat_id,
-                    text="Bulk queued at position {}. /cancel stops the active bulk only.".format(pos),
+                    text=(
+                        "Bulk queued at position {}.\n"
+                        "This updates when a job ahead finishes.\n"
+                        "/cancel stops only your bulk."
+                    ).format(pos),
                 )
+                item[4] = m.message_id
             except Exception:
                 pass
             return
         BULK_RUNNING = True
+        BULK_ACTIVE_USER = user_id
     t = threading.Thread(target=run_bulk_job, args=(bot, chat_id, bundles, user_id))
     t.daemon = True
     t.start()
 
 
-
 def cmd_cancel(update, context):
-    if not BULK_RUNNING and not BULK_QUEUE:
-        update.message.reply_text("No bulk running or queued.")
-        return
-    BULK_CANCEL.set()
-    # also clear queue?
-    cleared = 0
+    uid = update.effective_user.id
+    mine = []
     with BULK_LOCK:
-        cleared = len(BULK_QUEUE)
-        BULK_QUEUE[:] = []
-    update.message.reply_text(
-        "Cancel requested for active bulk.{}"
-        .format(" Cleared {} queued job(s).".format(cleared) if cleared else "")
-    )
-
+        hit_active = BULK_ACTIVE_USER == uid
+        mine = [item for item in BULK_QUEUE if len(item) >= 4 and item[3] == uid]
+        if mine:
+            BULK_QUEUE[:] = [item for item in BULK_QUEUE if not (len(item) >= 4 and item[3] == uid)]
+        if hit_active:
+            BULK_CANCEL_USERS.add(uid)
+    if not hit_active and not mine:
+        update.message.reply_text("You have no bulk running or queued.")
+        return
+    for item in mine:
+        if len(item) < 5 or not item[4]:
+            continue
+        qbot, qchat, qmid = item[0], item[1], item[4]
+        try:
+            qbot.edit_message_text(
+                chat_id=qchat,
+                message_id=qmid,
+                text="Your queued bulk was cancelled.",
+            )
+        except Exception:
+            pass
+    try:
+        _notify_queue_positions()
+    except Exception:
+        pass
+    parts = []
+    if hit_active:
+        parts.append("Your running bulk will stop after the current cookie.")
+    if mine:
+        parts.append("Removed {} queued job(s) of yours.".format(len(mine)))
+    update.message.reply_text(" ".join(parts))
 
 
 def extract_bundles_from_payload(data, filename=""):
