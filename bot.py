@@ -3,11 +3,14 @@
 Netflix Cookie Checker Telegram Bot
 python-telegram-bot v13 + Python 3.7
 
+BUILD: ROOST-PREMIUM-20261208-A
+Lines target: ~2695 | HTML cards + live bulk board
 """
 
 from __future__ import print_function
 
 import hashlib
+import html as html_mod
 import json
 import re
 import os
@@ -132,8 +135,112 @@ USER_MODE = {}
 BULK_LOCK = threading.Lock()
 BULK_RUNNING = False
 BULK_ACTIVE_USER = None
+BULK_ACTIVE_CHAT = None
+BULK_ACTIVE_BOT = None
+BULK_ACTIVE_START = None
+BULK_ACTIVE_TOTAL = 0
 BULK_CANCEL_USERS = set()
 BULK_QUEUE = []  # list of [bot, chat_id, bundles, user_id, queue_msg_id]
+
+# Telegram HTML premium styling helpers (Bot API parse_mode=HTML)
+PARSE_HTML = "HTML"
+
+
+def h(s):
+    """Escape for Telegram HTML."""
+    if s is None:
+        return ""
+    return html_mod.escape(str(s), quote=False)
+
+
+def h_bold(s):
+    return "<b>{}</b>".format(h(s))
+
+
+def h_code(s):
+    return "<code>{}</code>".format(h(s))
+
+
+def h_i(s):
+    return "<i>{}</i>".format(h(s))
+
+
+def h_link(label, url):
+    if not url:
+        return h(label)
+    return '<a href="{}">{}</a>'.format(html_mod.escape(str(url), quote=True), h(label))
+
+
+def premium_box(title, body_lines, footer=None):
+    """Stacked card with title bar + body rows."""
+    parts = [
+        "┏━━━━━━━━━━━━━━━━━━━━━━",
+        "┃ " + h_bold(title),
+        "┗━━━━━━━━━━━━━━━━━━━━━━",
+        "",
+    ]
+    for line in body_lines:
+        parts.append(line)
+    if footer:
+        parts.append("")
+        parts.append(h_i(footer))
+    return "\n".join(parts)
+
+
+def premium_ok(title, body_lines, footer=None):
+    return premium_box("✅ " + title, body_lines, footer)
+
+
+def premium_warn(title, body_lines, footer=None):
+    return premium_box("⚠️ " + title, body_lines, footer)
+
+
+def premium_err(title, body_lines, footer=None):
+    return premium_box("❌ " + title, body_lines, footer)
+
+
+def premium_info(title, body_lines, footer=None):
+    return premium_box("✨ " + title, body_lines, footer)
+
+
+def premium_progress(done, total, working, expired, errors, elapsed_s, cancelled=False, final=False):
+    total = max(int(total or 0), 1)
+    done = max(0, min(int(done or 0), total))
+    pct = int(100.0 * done / total)
+    bar_len = 12
+    filled = int(round(bar_len * done / float(total)))
+    bar = "█" * filled + "░" * (bar_len - filled)
+    state = "DONE" if final and not cancelled else ("CANCELLED" if cancelled else "LIVE")
+    lines = [
+        "{}  <b>{}</b>".format(h_code("[{}]".format(bar)), h("{}%".format(pct))),
+        "",
+        "📌 Status   · {}".format(h_bold(state)),
+        "📦 Progress · {} / {}".format(h_code(str(done)), h_code(str(total))),
+        "✅ Working  · {}".format(h_code(str(working))),
+        "⌛ Expired  · {}".format(h_code(str(expired))),
+        "⚡ Errors   · {}".format(h_code(str(errors))),
+        "⏱ Time     · {}".format(h_code("{:.1f}s".format(float(elapsed_s or 0)))),
+    ]
+    title = "Bulk finished" if final else "Bulk running"
+    return premium_box(title, lines)
+
+
+def tg_send(bot, chat_id, text, **kwargs):
+    kwargs.setdefault("parse_mode", PARSE_HTML)
+    kwargs.setdefault("disable_web_page_preview", True)
+    return bot.send_message(chat_id=chat_id, text=text, **kwargs)
+
+
+def tg_reply(update, text, **kwargs):
+    kwargs.setdefault("parse_mode", PARSE_HTML)
+    kwargs.setdefault("disable_web_page_preview", True)
+    return update.message.reply_text(text, **kwargs)
+
+
+def tg_edit(msg, text, **kwargs):
+    kwargs.setdefault("parse_mode", PARSE_HTML)
+    kwargs.setdefault("disable_web_page_preview", True)
+    return msg.edit_text(text, **kwargs)
 _CREDITS_LOCK = threading.Lock()
 _MONGO_CLIENT = None
 _CREDITS_COL = None
@@ -929,68 +1036,84 @@ def check_single_cookie(cookies):
 
 
 
-def format_report(result):
-    """Single-check Telegram text."""
-    def yn(v):
-        if v is True:
-            return "Yes"
-        if v is False:
-            return "No"
-        if v is None:
-            return "?"
-        return str(v)
+def _yn(v):
+    if v is True:
+        return "Yes"
+    if v is False:
+        return "No"
+    if v is None:
+        return "—"
+    return str(v)
 
+
+def format_report(result):
+    """Single-check Telegram HTML card."""
     token = result.get("token") or ""
     pc = result.get("pc_link") or (("https://netflix.com/?nftoken=" + token) if token else "")
     mobile = result.get("mobile_link") or (("https://netflix.com/unsupported?nftoken=" + token) if token else "")
     ios = result.get("tv_link") or (("https://netflix.com/tv2?nftoken=" + token) if token else "")
 
-    lines = []
-    lines.append("✅ Cookie is Valid!")
-    lines.append("")
+    body = []
     if token:
-        lines.append("🔗 PC Login: " + pc)
-        lines.append("🔗 Mobile Login: " + mobile)
-        lines.append("🔗 TV Login: " + ios)
+        body.append("🔗 " + h_bold("PC") + "     · " + h_link("Open login", pc))
+        body.append("📱 " + h_bold("Mobile") + " · " + h_link("Open login", mobile))
+        body.append("📺 " + h_bold("TV") + "     · " + h_link("Open login", ios))
         note = result.get("mint_error")
         if note and "browser session not accepted" in str(note):
-            lines.append("")
-            lines.append("⚠️ Links minted but Netflix did not set a browser session.")
+            body.append("")
+            body.append("⚠️ " + h_i("Links minted; Netflix may not set a browser session."))
     else:
         err = result.get("mint_error") or "no token"
-        lines.append("❌ Login links failed: " + str(err))
-    lines.append("")
-    lines.append("📊 Account Details")
-    lines.append("──────────────────────")
-    lines.append("⚡ Status")
-    lines.append("📋 Membership: " + str(result.get("membership") or "UNKNOWN"))
-    lines.append("🏠 Household Active: " + yn(result.get("household_active")))
-    lines.append("▶️ Playback Allowed: " + yn(result.get("playback_allowed")))
-    lines.append("🟢 Has Service: " + yn(result.get("has_service")))
-    lines.append("⏸️ Paused: " + yn(result.get("paused")))
-    lines.append("⏳ Pending Pause: " + yn(result.get("pending_pause")))
-    lines.append("🛑 On Hold: " + yn(result.get("on_hold")))
-    lines.append("📺 Plan: " + str(result.get("plan") or "Unknown"))
-    lines.append("🖥️ Video Quality: " + str(result.get("video_quality") or "Unknown"))
-    lines.append("📡 Max Streams: " + str(result.get("max_streams") if result.get("max_streams") is not None else "?"))
-    lines.append("")
-    lines.append("👤 Profile / Plan")
-    lines.append("👤 Name: " + str(result.get("name") or "?"))
-    lines.append("📧 Email: " + str(result.get("email") or "?"))
-    lines.append("🌍 Country: " + str(result.get("country") or "?"))
-    lines.append("🗓️ Member Since: " + str(result.get("member_since") or "?"))
-    lines.append("👑 Account Owner: " + yn(result.get("account_owner")))
-    lines.append("👥 Extra Members: " + yn(result.get("extra_members")))
-    lines.append("➕ Extra Member Slots: " + str(result.get("extra_member_slots") if result.get("extra_member_slots") is not None else "?"))
-    lines.append("🎭 Profiles: " + str(result.get("profiles") if result.get("profiles") is not None else "?"))
-    lines.append("📣 Ads Plan: " + yn(result.get("ads_plan")))
-    lines.append("🎁 Free Trial: " + yn(result.get("free_trial")))
-    lines.append("🤝 Partner Billed: " + yn(result.get("partner_billed")))
-    lines.append("🔑 Password Status: " + str(result.get("password_status") or "?"))
+        body.append("❌ Login links failed: " + h_code(err))
+
+    body.append("")
+    body.append(h_bold("📊 Status"))
+    body.append("· Membership     " + h_code(result.get("membership") or "UNKNOWN"))
+    body.append("· Household      " + h_code(_yn(result.get("household_active"))))
+    body.append("· Playback       " + h_code(_yn(result.get("playback_allowed"))))
+    body.append("· Has Service    " + h_code(_yn(result.get("has_service"))))
+    body.append("· Paused         " + h_code(_yn(result.get("paused"))))
+    body.append("· Pending Pause  " + h_code(_yn(result.get("pending_pause"))))
+    body.append("· On Hold        " + h_code(_yn(result.get("on_hold"))))
+    body.append("· Plan           " + h_code(result.get("plan") or "Unknown"))
+    body.append("· Video Quality  " + h_code(result.get("video_quality") or "Unknown"))
+    body.append(
+        "· Max Streams    "
+        + h_code(
+            str(result.get("max_streams") if result.get("max_streams") is not None else "—")
+        )
+    )
+    body.append("")
+    body.append(h_bold("👤 Profile"))
+    body.append("· Name           " + h_code(result.get("name") or "—"))
+    body.append("· Email          " + h_code(result.get("email") or "—"))
+    body.append("· Country        " + h_code(result.get("country") or "—"))
+    body.append("· Member Since   " + h_code(result.get("member_since") or "—"))
+    body.append("· Account Owner  " + h_code(_yn(result.get("account_owner"))))
+    body.append("· Extra Members  " + h_code(_yn(result.get("extra_members"))))
+    body.append(
+        "· Extra Slots    "
+        + h_code(
+            str(
+                result.get("extra_member_slots")
+                if result.get("extra_member_slots") is not None
+                else "—"
+            )
+        )
+    )
+    body.append(
+        "· Profiles       "
+        + h_code(str(result.get("profiles") if result.get("profiles") is not None else "—"))
+    )
+    body.append("· Ads Plan       " + h_code(_yn(result.get("ads_plan"))))
+    body.append("· Free Trial     " + h_code(_yn(result.get("free_trial"))))
+    body.append("· Partner Billed " + h_code(_yn(result.get("partner_billed"))))
+    body.append("· Password       " + h_code(result.get("password_status") or "—"))
+
+    footer = None
     if result.get("credits_remaining") is not None:
-        lines.append("")
-        lines.append("💳 Credits remaining: " + str(result.get("credits_remaining")))
-    return "\n".join(lines)
+        footer = "Credits remaining: {}".format(result.get("credits_remaining"))
+    return premium_ok("Cookie is Valid", body, footer=footer)
 
 
 def format_bulk_block(result, source="batch"):
@@ -1148,12 +1271,37 @@ def reply_result(status_msg, result, update, context):
     except Exception:
         pass
     if result["status"] == "working":
-        status_msg.edit_text(format_report(result))
+        try:
+            tg_edit(status_msg, format_report(result))
+        except Exception:
+            status_msg.edit_text(format_report(result), parse_mode=PARSE_HTML, disable_web_page_preview=True)
         return
     if result["status"] == "expired":
-        status_msg.edit_text("EXPIRED -- {}".format(result.get("message", "")))
+        msg = premium_warn(
+            "Cookie Expired",
+            [
+                "Reason · " + h_code(result.get("message") or "redirected / login required"),
+                "",
+                h_i("This cookie no longer grants access."),
+            ],
+        )
+        try:
+            tg_edit(status_msg, msg)
+        except Exception:
+            status_msg.edit_text(msg, parse_mode=PARSE_HTML)
         return
-    status_msg.edit_text("ERROR -- {}".format(result.get("message", "")))
+    msg = premium_err(
+        "Check Failed",
+        [
+            "Detail · " + h_code(result.get("message") or "unknown error"),
+            "",
+            h_i("Retry with a fresh cookie export."),
+        ],
+    )
+    try:
+        tg_edit(status_msg, msg)
+    except Exception:
+        status_msg.edit_text(msg, parse_mode=PARSE_HTML)
 
 
 
@@ -1407,6 +1555,11 @@ def main_keyboard(user_id=None):
                 {"text": "👤 User Credits", "style": "primary"},
             ]
         )
+        rows.append(
+            [
+                {"text": "📡 Live Bulks", "style": "danger"},
+            ]
+        )
     return {
         "keyboard": rows,
         "resize_keyboard": True,
@@ -1424,19 +1577,31 @@ def start(update, context):
     USER_MODE[uid] = None
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
-    update.message.reply_text(
-        "Netflix Cookie Checker\n\n"
-        "Credits: {}\n\n"
-        "Pick a button first, then send cookies.\n"
-        "1 credit = 1 cookie check (single or each in bulk).\n"
-        "Cookies sent without Single/Bulk are ignored.\n\n"
-        "Single Check — one cookie, text result\n"
-        "Bulk Check — many cookies / zip, report file\n"
-        "Cancel Bulk — stop only your bulk (running or queued)\n"
-        "My Credits — show balance\n"
-        "Start — reset mode + show menu\n\n"
-        "Admin: Grant / Set Credits / User Credits\n"
-        "Only one bulk runs at a time; others queue.".format(bal_s),
+    body = [
+        "💳 Credits · " + h_code(bal_s),
+        "",
+        h_bold("How to use"),
+        "1. Tap " + h_bold("Single Check") + " or " + h_bold("Bulk Check"),
+        "2. Send cookie text / .txt / .zip",
+        "3. Get live status + polished report",
+        "",
+        "· 1 credit = 1 cookie",
+        "· Idle sends without a mode are ignored",
+        "· Bulk queues; only one runs at a time",
+        "· Cancel stops only your bulk",
+    ]
+    if is_admin(uid):
+        body.extend(
+            [
+                "",
+                h_bold("Admin"),
+                "· Grant / Set Credits / User Credits",
+                "· Live Bulks · " + h_code("/forcecancel <user_id>"),
+            ]
+        )
+    tg_reply(
+        update,
+        premium_info("Netflix Cookie Checker", body, footer="Sharp. Clean. Live."),
         reply_markup=main_keyboard(uid),
     )
 
@@ -1447,8 +1612,17 @@ def cmd_chk(update, context):
     USER_MODE[uid] = "chk"
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
-    update.message.reply_text(
-        "Mode: Single Check.\nCredits: {}\nSend one cookie file or paste text.".format(bal_s),
+    tg_reply(
+        update,
+        premium_info(
+            "Single Check armed",
+            [
+                "Mode · " + h_bold("Single"),
+                "Credits · " + h_code(bal_s),
+                "",
+                "Send one cookie file or paste Netscape / NetflixId text.",
+            ],
+        ),
         reply_markup=main_keyboard(update.effective_user.id),
     )
 
@@ -1459,11 +1633,19 @@ def cmd_bulk(update, context):
     USER_MODE[uid] = "bulk"
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
-    update.message.reply_text(
-        "Mode: Bulk Check.\nCredits: {}\n"
-        "Send a file / zip / paste with many cookies.\n"
-        "1 credit charged per cookie checked.\n"
-        "Working hits only → report .txt".format(bal_s),
+    tg_reply(
+        update,
+        premium_info(
+            "Bulk Check armed",
+            [
+                "Mode · " + h_bold("Bulk"),
+                "Credits · " + h_code(bal_s),
+                "",
+                "Send file / zip / multi-cookie paste.",
+                "1 credit per cookie checked.",
+                "Live progress bar · working-only .txt report.",
+            ],
+        ),
         reply_markup=main_keyboard(update.effective_user.id),
     )
 
@@ -1472,13 +1654,20 @@ def status(update, context):
     uid = update.effective_user.id
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
-    update.message.reply_text(
-        "Mode: {}\nCredits: {}\nProxies: {}\nBulk running: {}\nQueue: {}".format(
-            get_mode(uid) or "idle",
-            bal_s,
-            len(VALID_PROXIES),
-            "yes" if BULK_RUNNING else "no",
-            len(BULK_QUEUE),
+    with BULK_LOCK:
+        running = BULK_RUNNING
+        qlen = len(BULK_QUEUE)
+    tg_reply(
+        update,
+        premium_info(
+            "System status",
+            [
+                "Mode · " + h_code(get_mode(uid) or "idle"),
+                "Credits · " + h_code(bal_s),
+                "Proxies · " + h_code(str(len(VALID_PROXIES))),
+                "Bulk · " + h_code("running" if running else "idle"),
+                "Queue · " + h_code(str(qlen)),
+            ],
         ),
         reply_markup=main_keyboard(update.effective_user.id),
     )
@@ -1491,40 +1680,69 @@ def cmd_credits(update, context):
         try:
             target = int(args[0])
         except Exception:
-            update.message.reply_text("Usage: /credits [user_id]")
+            tg_reply(update, premium_err("Usage", [h_code("/credits <user_id>")]))
             return
-        update.message.reply_text("User {} credits: {}".format(target, get_credits(target)))
+        tg_reply(
+            update,
+            premium_info(
+                "User credits",
+                ["User · " + h_code(str(target)), "Balance · " + h_code(str(get_credits(target)))],
+            ),
+        )
         return
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
-    update.message.reply_text("Your credits: {}".format(bal_s), reply_markup=main_keyboard(update.effective_user.id))
+    tg_reply(
+        update,
+        premium_info("Your credits", ["Balance · " + h_code(bal_s)]),
+        reply_markup=main_keyboard(update.effective_user.id),
+    )
 
 
 def cmd_grant(update, context):
     if not is_admin(update.effective_user.id):
-        update.message.reply_text("Admin only.")
+        tg_reply(update, premium_err("Admin only", ["This command is restricted."]))
         return
     args = context.args if context.args else []
     if len(args) < 2:
-        update.message.reply_text(
-            "Usage:\n"
-            "/grant <user_id> <amount>   add credits\n"
-            "/setcredits <user_id> <amount>   set balance"
+        tg_reply(
+            update,
+            premium_info(
+                "Grant credits",
+                [
+                    h_code("/grant <user_id> <amount>"),
+                    h_code("/setcredits <user_id> <amount>"),
+                ],
+            ),
         )
         return
     try:
         target = int(args[0])
         amount = int(args[1])
     except Exception:
-        update.message.reply_text("user_id and amount must be integers.")
+        tg_reply(update, premium_err("Invalid input", ["user_id and amount must be integers."]))
         return
     touch_user(update, action="grant", extra={"target": target, "amount": amount})
     new_bal = add_credits(target, amount)
-    update.message.reply_text("Granted {} credits to {}.\nNew balance: {}".format(amount, target, new_bal))
+    tg_reply(
+        update,
+        premium_ok(
+            "Credits granted",
+            [
+                "User · " + h_code(str(target)),
+                "Added · " + h_code(str(amount)),
+                "New balance · " + h_code(str(new_bal)),
+            ],
+        ),
+    )
     try:
-        context.bot.send_message(
-            chat_id=target,
-            text="You received {} credits.\nBalance: {}".format(amount, new_bal),
+        tg_send(
+            context.bot,
+            target,
+            premium_ok(
+                "Credits received",
+                ["Added · " + h_code(str(amount)), "Balance · " + h_code(str(new_bal))],
+            ),
         )
     except Exception:
         pass
@@ -1532,45 +1750,79 @@ def cmd_grant(update, context):
 
 def cmd_setcredits(update, context):
     if not is_admin(update.effective_user.id):
-        update.message.reply_text("Admin only.")
+        tg_reply(update, premium_err("Admin only", ["This command is restricted."]))
         return
     args = context.args if context.args else []
     if len(args) < 2:
-        update.message.reply_text("Usage: /setcredits <user_id> <amount>")
+        tg_reply(update, premium_info("Set credits", [h_code("/setcredits <user_id> <amount>")]))
         return
     try:
         target = int(args[0])
         amount = int(args[1])
     except Exception:
-        update.message.reply_text("user_id and amount must be integers.")
+        tg_reply(update, premium_err("Invalid input", ["user_id and amount must be integers."]))
         return
     touch_user(update, action="setcredits", extra={"target": target, "amount": amount})
     new_bal = set_credits(target, amount)
-    update.message.reply_text("Set user {} credits to {}.".format(target, new_bal))
-
+    tg_reply(
+        update,
+        premium_ok(
+            "Credits set",
+            ["User · " + h_code(str(target)), "Balance · " + h_code(str(new_bal))],
+        ),
+    )
 
 
 def run_single(update, context, data):
     uid = update.effective_user.id
     ok, bal = take_credit(uid)
     if not ok:
-        update.message.reply_text(
-            "Not enough credits (need 1). Balance: {}\nAsk admin to /grant".format(bal),
+        tg_reply(
+            update,
+            premium_err(
+                "Not enough credits",
+                [
+                    "Need · " + h_code("1"),
+                    "Balance · " + h_code(str(bal)),
+                    "",
+                    "Ask admin to " + h_code("/grant"),
+                ],
+            ),
             reply_markup=main_keyboard(update.effective_user.id),
         )
         return
-    status_msg = update.message.reply_text(
-        "Checking... (credits left: {})".format("∞" if is_admin(uid) else bal)
+    status_msg = tg_reply(
+        update,
+        premium_info(
+            "Checking cookie",
+            [
+                "Status · " + h_bold("LIVE"),
+                "Credits left · " + h_code("∞" if is_admin(uid) else str(bal)),
+            ],
+            footer="Hold on — validating + minting links…",
+        ),
     )
     if isinstance(data, list):
         cookies = data
     else:
         cookies = load_cookies(data)
     if not cookies:
-        # refund if parse fail
         if not is_admin(uid):
             add_credits(uid, 1)
-        status_msg.edit_text("Could not parse cookies from text.")
+        try:
+            tg_edit(
+                status_msg,
+                premium_err(
+                    "Parse failed",
+                    [
+                        "Could not read cookies from that text.",
+                        "",
+                        h_i("Credit refunded."),
+                    ],
+                ),
+            )
+        except Exception:
+            pass
         return
     result = check_single_cookie(cookies)
     reply_result(status_msg, result, update, context)
@@ -1591,53 +1843,35 @@ def _notify_queue_positions():
             qbot.edit_message_text(
                 chat_id=qchat,
                 message_id=qmid,
-                text=(
-                    "Bulk queued at position {}.\n"
-                    "This updates when a job ahead finishes.\n"
-                    "/cancel stops only your bulk."
-                ).format(i),
+                text=premium_info(
+                    "Queued bulk",
+                    [
+                        "Position · " + h_code(str(i)),
+                        "Updates when a job ahead finishes.",
+                        "Cancel · " + h_code("/cancel"),
+                    ],
+                ),
+                parse_mode=PARSE_HTML,
+                disable_web_page_preview=True,
             )
         except Exception:
             pass
 
 
-def _progress_text(done, total, valid, expired, errors, skipped, seconds, cancelled=False, thread_error=None):
-    width = 26
-    if total <= 0:
-        pct = 0
-        filled = 0
-    else:
-        pct = int((100 * done) / total)
-        filled = int((width * done) / total)
-        if done >= total:
-            filled = width
-            pct = 100
-    bar = "[" + ("■" * filled) + ("□" * (width - filled)) + "] {}%".format(pct)
-    lines = [
-        "⏳ Bulk Check Progress",
-        "",
-        bar,
-        "",
-        "📊 Progress: {}/{}".format(done, total),
-        "✅ Valid: {}".format(valid),
-        "❌ Expired: {}".format(expired),
-        "⚠️ Error: {}".format(errors),
-    ]
+def _progress_text(done, total, valid, expired, errors, skipped, seconds, cancelled=False, thread_error=None, final=False):
+    text = premium_progress(
+        done, total, valid, expired, errors, seconds, cancelled=cancelled, final=final
+    )
     if skipped:
-        lines.append("⏭️ Skipped: {}".format(skipped))
-    lines.append("")
-    lines.append("⏱️ Time Taken: {:.2f}s".format(seconds))
-    if cancelled:
-        lines.append("")
-        lines.append("Cancelled.")
+        text += "\n⏭️ Skipped · " + h_code(str(skipped))
     if thread_error:
-        lines.append("")
-        lines.append("Thread error: {}".format(thread_error[:400]))
-    return "\n".join(lines)
+        text += "\n\n⚠️ " + h_code(str(thread_error)[:300])
+    return text
 
 
 def run_bulk_job(bot, chat_id, bundles, user_id):
-    global BULK_RUNNING, BULK_ACTIVE_USER
+    global BULK_RUNNING, BULK_ACTIVE_USER, BULK_ACTIVE_CHAT, BULK_ACTIVE_BOT
+    global BULK_ACTIVE_START, BULK_ACTIVE_TOTAL
     total = len(bundles)
     working = 0
     expired = 0
@@ -1651,14 +1885,19 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
     next_job = None
     with BULK_LOCK:
         BULK_ACTIVE_USER = user_id
+        BULK_ACTIVE_CHAT = chat_id
+        BULK_ACTIVE_BOT = bot
+        BULK_ACTIVE_START = t0
+        BULK_ACTIVE_TOTAL = total
 
     def elapsed():
         return time.time() - t0
 
     try:
-        msg = bot.send_message(
-            chat_id=chat_id,
-            text=_progress_text(0, total, 0, 0, 0, 0, 0.0),
+        msg = tg_send(
+            bot,
+            chat_id,
+            _progress_text(0, total, 0, 0, 0, 0, 0.0),
         )
         progress_id = msg.message_id
     except Exception as exc:
@@ -1673,14 +1912,24 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 chat_id=chat_id,
                 message_id=progress_id,
                 text=_progress_text(
-                    done, total, working, expired, errors, skipped, elapsed(),
-                    cancelled=cancelled, thread_error=thread_error,
+                    done,
+                    total,
+                    working,
+                    expired,
+                    errors,
+                    skipped,
+                    elapsed(),
+                    cancelled=cancelled,
+                    thread_error=thread_error,
+                    final=final,
                 ),
+                parse_mode=PARSE_HTML,
+                disable_web_page_preview=True,
             )
         except Exception as exc:
-            # "message is not modified" and flood waits must not kill the thread
             print("[!] bulk progress edit: {}".format(exc))
 
+    last_done = 0
     try:
         for idx, cookies in enumerate(bundles, 1):
             with BULK_LOCK:
@@ -1696,9 +1945,17 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
             if not ok:
                 skipped += total - idx + 1
                 try:
-                    bot.send_message(
-                        chat_id=chat_id,
-                        text="Out of credits at {}/{}. Balance: 0. Remaining cookies skipped.".format(idx - 1, total),
+                    tg_send(
+                        bot,
+                        chat_id,
+                        premium_warn(
+                            "Out of credits",
+                            [
+                                "Stopped at · " + h_code("{}/{}".format(idx - 1, total)),
+                                "Balance · " + h_code("0"),
+                                "Remaining cookies skipped.",
+                            ],
+                        ),
                     )
                 except Exception:
                     pass
@@ -1719,6 +1976,7 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 errors += 1
                 thread_error = str(exc)
                 print("[!] bulk cookie error: {}".format(exc))
+            last_done = idx
             edit_progress(idx)
     except Exception as exc:
         thread_error = str(exc)
@@ -1726,7 +1984,26 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         print("[!] bulk thread error: {}".format(exc))
 
     taken = elapsed()
-    edit_progress(working + expired + errors, final=True)
+    edit_progress(last_done if cancelled else (working + expired + errors), final=True)
+
+    if cancelled:
+        try:
+            tg_send(
+                bot,
+                chat_id,
+                premium_warn(
+                    "Bulk cancelled",
+                    [
+                        "Checked · " + h_code("{}/{}".format(last_done, total)),
+                        "Valid · " + h_code(str(working)),
+                        "Expired · " + h_code(str(expired)),
+                        "Error · " + h_code(str(errors)),
+                        "Time · " + h_code("{:.2f}s".format(taken)),
+                    ],
+                ),
+            )
+        except Exception:
+            pass
 
     if blocks:
         header = (
@@ -1746,7 +2023,7 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         body = body.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
         bio = io.BytesIO(body.encode("utf-8", errors="replace"))
         bio.name = "netflix_bulk_report.txt"
-        caption = "Bulk done. Working cookies only: {}{}.\n⏱️ Time Taken: {:.2f}s".format(
+        caption = "Bulk done · working only: {}{} · {:.2f}s".format(
             working, " (cancelled)" if cancelled else "", taken
         )
         try:
@@ -1754,14 +2031,37 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         except Exception as exc:
             print("[!] bulk file send: {}".format(exc))
             try:
-                bot.send_message(chat_id=chat_id, text="Bulk finished but file send failed: {}".format(exc))
+                tg_send(
+                    bot,
+                    chat_id,
+                    premium_err("Report send failed", [h_code(str(exc)[:200])]),
+                )
             except Exception:
                 pass
+    elif not cancelled:
+        try:
+            tg_send(
+                bot,
+                chat_id,
+                premium_warn(
+                    "Bulk finished",
+                    [
+                        "Working cookies · " + h_code("0"),
+                        "Time · " + h_code("{:.2f}s".format(taken)),
+                    ],
+                ),
+            )
+        except Exception:
+            pass
 
     try:
         with BULK_LOCK:
             BULK_RUNNING = False
             BULK_ACTIVE_USER = None
+            BULK_ACTIVE_CHAT = None
+            BULK_ACTIVE_BOT = None
+            BULK_ACTIVE_START = None
+            BULK_ACTIVE_TOTAL = 0
             BULK_CANCEL_USERS.discard(user_id)
             if BULK_QUEUE:
                 next_job = BULK_QUEUE.pop(0)
@@ -1771,6 +2071,10 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         print("[!] bulk queue advance failed: {}".format(exc))
         BULK_RUNNING = False
         BULK_ACTIVE_USER = None
+        BULK_ACTIVE_CHAT = None
+        BULK_ACTIVE_BOT = None
+        BULK_ACTIVE_START = None
+        BULK_ACTIVE_TOTAL = 0
         next_job = None
         BULK_CANCEL_USERS.discard(user_id)
 
@@ -1782,18 +2086,27 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
     if next_job:
         nbot, nchat, nbundles, nuid = next_job[0], next_job[1], next_job[2], next_job[3]
         nmid = next_job[4] if len(next_job) >= 5 else None
-        started_note = "Queued bulk is starting now ({} cookies).".format(len(nbundles))
+        started_note = premium_info(
+            "Queued bulk starting",
+            ["Cookies · " + h_code(str(len(nbundles)))],
+        )
         if nmid:
             try:
-                nbot.edit_message_text(chat_id=nchat, message_id=nmid, text=started_note)
+                nbot.edit_message_text(
+                    chat_id=nchat,
+                    message_id=nmid,
+                    text=started_note,
+                    parse_mode=PARSE_HTML,
+                    disable_web_page_preview=True,
+                )
             except Exception:
                 try:
-                    nbot.send_message(chat_id=nchat, text=started_note)
+                    tg_send(nbot, nchat, started_note)
                 except Exception:
                     pass
         else:
             try:
-                nbot.send_message(chat_id=nchat, text=started_note)
+                tg_send(nbot, nchat, started_note)
             except Exception:
                 pass
         t = threading.Thread(target=run_bulk_job, args=(nbot, nchat, nbundles, nuid))
@@ -1803,19 +2116,51 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
 
 def enqueue_bulk(bot, chat_id, bundles, user_id):
     global BULK_RUNNING, BULK_ACTIVE_USER
+    need = len(bundles or [])
+    if need <= 0:
+        try:
+            tg_send(bot, chat_id, premium_err("No cookies", ["Nothing to check in that payload."]))
+        except Exception:
+            pass
+        return
+    if not is_admin(user_id):
+        bal = get_credits(user_id)
+        if bal < need:
+            try:
+                tg_send(
+                    bot,
+                    chat_id,
+                    premium_err(
+                        "Not enough credits for bulk",
+                        [
+                            "Cookies · " + h_code(str(need)),
+                            "Need · " + h_code(str(need)),
+                            "Balance · " + h_code(str(bal)),
+                            "Ask admin · " + h_code("/grant"),
+                        ],
+                    ),
+                )
+            except Exception:
+                pass
+            return
     with BULK_LOCK:
         if BULK_RUNNING:
             item = [bot, chat_id, bundles, user_id, None]
             BULK_QUEUE.append(item)
             pos = len(BULK_QUEUE)
             try:
-                m = bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        "Bulk queued at position {}.\n"
-                        "This updates when a job ahead finishes.\n"
-                        "/cancel stops only your bulk."
-                    ).format(pos),
+                m = tg_send(
+                    bot,
+                    chat_id,
+                    premium_info(
+                        "Bulk queued",
+                        [
+                            "Position · " + h_code(str(pos)),
+                            "Cookies · " + h_code(str(need)),
+                            "Updates when a job ahead finishes.",
+                            "Cancel · " + h_code("/cancel"),
+                        ],
+                    ),
                 )
                 item[4] = m.message_id
             except Exception:
@@ -1839,7 +2184,10 @@ def cmd_cancel(update, context):
         if hit_active:
             BULK_CANCEL_USERS.add(uid)
     if not hit_active and not mine:
-        update.message.reply_text("You have no bulk running or queued.")
+        tg_reply(
+            update,
+            premium_info("Nothing to cancel", ["No bulk running or queued for you."]),
+        )
         return
     for item in mine:
         if len(item) < 5 or not item[4]:
@@ -1849,7 +2197,9 @@ def cmd_cancel(update, context):
             qbot.edit_message_text(
                 chat_id=qchat,
                 message_id=qmid,
-                text="Your queued bulk was cancelled.",
+                text=premium_warn("Queued bulk cancelled", ["Removed from queue."]),
+                parse_mode=PARSE_HTML,
+                disable_web_page_preview=True,
             )
         except Exception:
             pass
@@ -1857,12 +2207,177 @@ def cmd_cancel(update, context):
         _notify_queue_positions()
     except Exception:
         pass
-    parts = []
+    body = []
     if hit_active:
-        parts.append("Your running bulk will stop after the current cookie.")
+        body.append("Running bulk stops after the current cookie.")
+        body.append("You will get a cancelled summary.")
     if mine:
-        parts.append("Removed {} queued job(s) of yours.".format(len(mine)))
-    update.message.reply_text(" ".join(parts))
+        body.append("Removed " + h_code(str(len(mine))) + " queued job(s).")
+    tg_reply(update, premium_ok("Cancel received", body))
+
+
+def _fmt_elapsed(seconds):
+    try:
+        s = int(max(0, seconds))
+    except Exception:
+        s = 0
+    h = s // 3600
+    m = (s % 3600) // 60
+    sec = s % 60
+    if h:
+        return "{}h {:02d}m {:02d}s".format(h, m, sec)
+    if m:
+        return "{}m {:02d}s".format(m, sec)
+    return "{}s".format(sec)
+
+
+def cmd_live_bulks(update, context):
+    if not is_admin(update.effective_user.id):
+        tg_reply(update, premium_err("Admin only", ["This board is restricted."]))
+        return
+    now = time.time()
+    body = []
+    with BULK_LOCK:
+        active_uid = BULK_ACTIVE_USER
+        active_chat = BULK_ACTIVE_CHAT
+        active_start = BULK_ACTIVE_START
+        active_total = BULK_ACTIVE_TOTAL
+        queue_snap = list(BULK_QUEUE)
+        cancelling = set(BULK_CANCEL_USERS)
+    if active_uid is not None:
+        elapsed = _fmt_elapsed(now - active_start) if active_start else "—"
+        flag = " · cancel pending" if active_uid in cancelling else ""
+        body.append(h_bold("RUNNING" + flag))
+        body.append("· user_id  " + h_code(str(active_uid)))
+        body.append("· chat_id  " + h_code(str(active_chat)))
+        body.append("· cookies  " + h_code(str(active_total)))
+        body.append("· elapsed  " + h_code(elapsed))
+        body.append("")
+    else:
+        body.append(h_bold("RUNNING") + " · none")
+        body.append("")
+    if queue_snap:
+        body.append(h_bold("QUEUE") + " · " + h_code(str(len(queue_snap))))
+        for i, item in enumerate(queue_snap, 1):
+            qchat = item[1] if len(item) > 1 else "?"
+            quid = item[3] if len(item) > 3 else "?"
+            qn = len(item[2]) if len(item) > 2 and item[2] is not None else "?"
+            body.append(
+                "#{}. user {} · chat {} · cookies {}".format(
+                    i, h_code(str(quid)), h_code(str(qchat)), h_code(str(qn))
+                )
+            )
+        body.append("")
+    else:
+        body.append(h_bold("QUEUE") + " · empty")
+        body.append("")
+    body.append("Force cancel · " + h_code("/forcecancel <user_id>"))
+    body.append(h_i("Target user is notified."))
+    tg_reply(
+        update,
+        premium_info("Live bulk board", body),
+        reply_markup=main_keyboard(update.effective_user.id),
+    )
+
+
+def cmd_forcecancel(update, context):
+    if not is_admin(update.effective_user.id):
+        tg_reply(update, premium_err("Admin only", ["This command is restricted."]))
+        return
+    args = context.args if context.args else []
+    if not args:
+        tg_reply(
+            update,
+            premium_info(
+                "Force cancel",
+                [h_code("/forcecancel <user_id>"), "Use Live Bulks to find ids."],
+            ),
+        )
+        return
+    try:
+        target = int(args[0])
+    except Exception:
+        tg_reply(update, premium_err("Invalid input", ["user_id must be a number."]))
+        return
+
+    notify_bot = None
+    notify_chat = None
+    hit_active = False
+    removed_q = 0
+
+    with BULK_LOCK:
+        if BULK_ACTIVE_USER == target:
+            hit_active = True
+            BULK_CANCEL_USERS.add(target)
+            notify_bot = BULK_ACTIVE_BOT
+            notify_chat = BULK_ACTIVE_CHAT
+        kept = []
+        for item in BULK_QUEUE:
+            if len(item) >= 4 and item[3] == target:
+                removed_q += 1
+                if notify_bot is None:
+                    notify_bot = item[0]
+                    notify_chat = item[1]
+                if len(item) >= 5 and item[4]:
+                    try:
+                        item[0].edit_message_text(
+                            chat_id=item[1],
+                            message_id=item[4],
+                            text=premium_warn(
+                                "Queued bulk cancelled by admin",
+                                ["Your place in queue was removed."],
+                            ),
+                            parse_mode=PARSE_HTML,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception:
+                        pass
+            else:
+                kept.append(item)
+        BULK_QUEUE[:] = kept
+
+    if not hit_active and removed_q == 0:
+        tg_reply(
+            update,
+            premium_info(
+                "No bulk found",
+                ["user_id · " + h_code(str(target)), "Nothing running or queued."],
+            ),
+        )
+        return
+
+    if notify_bot is not None and notify_chat is not None:
+        try:
+            if hit_active:
+                msg = premium_warn(
+                    "Bulk cancelled by admin",
+                    ["Running job stops after the current cookie."],
+                )
+            else:
+                msg = premium_warn(
+                    "Bulk cancelled by admin",
+                    ["Your queued job was removed."],
+                )
+            tg_send(notify_bot, notify_chat, msg)
+        except Exception:
+            pass
+
+    try:
+        _notify_queue_positions()
+    except Exception:
+        pass
+
+    body = ["user_id · " + h_code(str(target))]
+    if hit_active:
+        body.append("Running job marked stop.")
+    if removed_q:
+        body.append("Removed " + h_code(str(removed_q)) + " queued job(s).")
+    body.append("User notified.")
+    tg_reply(
+        update,
+        premium_ok("Force cancel", body),
+        reply_markup=main_keyboard(update.effective_user.id),
+    )
 
 
 def extract_bundles_from_payload(data, filename=""):
@@ -1939,7 +2454,7 @@ def handle_document(update, context):
         file = context.bot.get_file(doc.file_id)
         data = file.download_as_bytearray()
     except Exception as e:
-        update.message.reply_text("Download failed: {}".format(e))
+        tg_reply(update, premium_err("Download failed", [h_code(str(e)[:200])]))
         return
 
     uid = update.effective_user.id
@@ -1947,8 +2462,12 @@ def handle_document(update, context):
     filename = doc.file_name or ""
 
     if mode not in ("chk", "bulk"):
-        update.message.reply_text(
-            "Pick Single Check or Bulk Check first, then send the file.",
+        tg_reply(
+            update,
+            premium_info(
+                "Mode required",
+                ["Tap Single Check or Bulk Check first, then send the file."],
+            ),
             reply_markup=main_keyboard(update.effective_user.id),
         )
         return
@@ -1956,11 +2475,11 @@ def handle_document(update, context):
     try:
         bundles = extract_bundles_from_payload(data, filename)
     except Exception as e:
-        update.message.reply_text("Could not read file: {}".format(e))
+        tg_reply(update, premium_err("Could not read file", [h_code(str(e)[:200])]))
         return
 
     if not bundles:
-        update.message.reply_text("Could not parse any cookies from file.")
+        tg_reply(update, premium_err("Parse failed", ["No cookies found in that file."]))
         return
 
     if mode == "bulk":
@@ -1968,23 +2487,46 @@ def handle_document(update, context):
         enqueue_bulk(context.bot, update.effective_chat.id, bundles, update.effective_user.id)
         return
 
-    # single: first cookie only
     USER_MODE[uid] = None
     ok, bal = take_credit(uid)
     if not ok:
-        update.message.reply_text(
-            "Not enough credits (need 1). Balance: {}\nAsk admin to /grant".format(bal),
+        tg_reply(
+            update,
+            premium_err(
+                "Not enough credits",
+                [
+                    "Need · " + h_code("1"),
+                    "Balance · " + h_code(str(bal)),
+                    "Ask admin · " + h_code("/grant"),
+                ],
+            ),
             reply_markup=main_keyboard(update.effective_user.id),
         )
         return
-    status_msg = update.message.reply_text(
-        "Checking... (credits left: {})".format("∞" if is_admin(uid) else bal)
+    status_msg = tg_reply(
+        update,
+        premium_info(
+            "Checking cookie",
+            [
+                "Status · " + h_bold("LIVE"),
+                "Credits left · " + h_code("∞" if is_admin(uid) else str(bal)),
+            ],
+            footer="Hold on — validating + minting links…",
+        ),
     )
     result = check_single_cookie(bundles[0])
     reply_result(status_msg, result, update, context)
     if len(bundles) > 1:
-        update.message.reply_text(
-            "File had {} cookies. Single Check uses the first. Use Bulk Check for all.".format(len(bundles)),
+        tg_reply(
+            update,
+            premium_info(
+                "Note",
+                [
+                    "File had " + h_code(str(len(bundles))) + " cookies.",
+                    "Single Check used the first.",
+                    "Use Bulk Check for all.",
+                ],
+            ),
             reply_markup=main_keyboard(update.effective_user.id),
         )
 
@@ -1994,8 +2536,6 @@ def handle_text(update, context):
     uid = update.effective_user.id
     low = text_data.lower()
 
-    # reply-keyboard buttons
-    # strip leading emoji / symbols for matching
     norm = re.sub(r"^[^a-zA-Z/]+", "", low).strip()
 
     if norm in ("single check", "/chk", "chk") or low.endswith("single check"):
@@ -2010,35 +2550,58 @@ def handle_text(update, context):
         return cmd_credits(update, context)
     if norm in ("grant",) or low.endswith("grant"):
         if not is_admin(uid):
-            update.message.reply_text("Admin only.")
+            tg_reply(update, premium_err("Admin only", ["This action is restricted."]))
             return
-        update.message.reply_text(
-            "Grant credits:\n/grant <user_id> <amount>\n\nExample:\n/grant 123456789 50"
+        tg_reply(
+            update,
+            premium_info(
+                "Grant credits",
+                [h_code("/grant <user_id> <amount>"), "Example · " + h_code("/grant 123456789 50")],
+            ),
         )
         return
     if norm in ("set credits", "setcredits") or low.endswith("set credits"):
         if not is_admin(uid):
-            update.message.reply_text("Admin only.")
+            tg_reply(update, premium_err("Admin only", ["This action is restricted."]))
             return
-        update.message.reply_text(
-            "Set exact balance:\n/setcredits <user_id> <amount>\n\nExample:\n/setcredits 123456789 100"
+        tg_reply(
+            update,
+            premium_info(
+                "Set credits",
+                [
+                    h_code("/setcredits <user_id> <amount>"),
+                    "Example · " + h_code("/setcredits 123456789 100"),
+                ],
+            ),
         )
         return
     if norm in ("user credits",) or low.endswith("user credits"):
         if not is_admin(uid):
-            update.message.reply_text("Admin only.")
+            tg_reply(update, premium_err("Admin only", ["This action is restricted."]))
             return
-        update.message.reply_text(
-            "View user balance:\n/credits <user_id>\n\nExample:\n/credits 123456789"
+        tg_reply(
+            update,
+            premium_info(
+                "User credits",
+                [h_code("/credits <user_id>"), "Example · " + h_code("/credits 123456789")],
+            ),
         )
         return
+    if norm in ("live bulks", "livebulks", "/bulks", "bulks") or low.endswith("live bulks"):
+        return cmd_live_bulks(update, context)
+    if norm in ("forcecancel", "/forcecancel") or low.startswith("/forcecancel"):
+        return cmd_forcecancel(update, context)
     if norm in ("help", "/help", "/start", "start") or low.endswith("help") or low.endswith("start"):
         return start(update, context)
 
     mode = get_mode(uid)
     if mode not in ("chk", "bulk"):
-        update.message.reply_text(
-            "Pick Single Check or Bulk Check first, then send cookies.",
+        tg_reply(
+            update,
+            premium_info(
+                "Mode required",
+                ["Tap Single Check or Bulk Check first, then send cookies."],
+            ),
             reply_markup=main_keyboard(update.effective_user.id),
         )
         return
@@ -2046,13 +2609,12 @@ def handle_text(update, context):
     if mode == "bulk":
         bundles = split_cookie_bundles(text_data)
         if not bundles:
-            update.message.reply_text("Could not parse cookies from text.")
+            tg_reply(update, premium_err("Parse failed", ["Could not parse cookies from text."]))
             return
-        USER_MODE[uid] = None  # consume mode; bulk runs in background
+        USER_MODE[uid] = None
         enqueue_bulk(context.bot, update.effective_chat.id, bundles, update.effective_user.id)
         return
 
-    # single
     USER_MODE[uid] = None
     run_single(update, context, text_data)
 
@@ -2122,6 +2684,9 @@ def main():
     dp.add_handler(CommandHandler("credits", cmd_credits))
     dp.add_handler(CommandHandler("grant", cmd_grant))
     dp.add_handler(CommandHandler("setcredits", cmd_setcredits))
+    dp.add_handler(CommandHandler("bulks", cmd_live_bulks))
+    dp.add_handler(CommandHandler("livebulks", cmd_live_bulks))
+    dp.add_handler(CommandHandler("forcecancel", cmd_forcecancel))
     dp.add_handler(MessageHandler(Filters.document, handle_document))
     dp.add_handler(MessageHandler(Filters.text & ~Filters.command, handle_text))
     updater.start_polling()
