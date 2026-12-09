@@ -3,8 +3,7 @@
 Netflix Cookie Checker Telegram Bot
 python-telegram-bot v13 + Python 3.7
 
-BUILD: ROOST-PREMIUM-20261208-A
-Lines target: ~2695 | HTML cards + live bulk board
+
 """
 
 from __future__ import print_function
@@ -133,14 +132,18 @@ MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 MONGO_DB = os.environ.get("MONGO_DB", "netflix_bot").strip()
 USER_MODE = {}
 BULK_LOCK = threading.Lock()
-BULK_RUNNING = False
-BULK_ACTIVE_USER = None
-BULK_ACTIVE_CHAT = None
-BULK_ACTIVE_BOT = None
-BULK_ACTIVE_START = None
-BULK_ACTIVE_TOTAL = 0
-BULK_CANCEL_USERS = set()
-BULK_QUEUE = []  # list of [bot, chat_id, bundles, user_id, queue_msg_id]
+# Parallel bulk jobs: job_id -> dict
+# {
+#   "job_id": str, "user_id": int, "chat_id": int, "bot": bot,
+#   "total": int, "done": int, "working": int, "expired": int, "errors": int,
+#   "skipped": int, "start": float, "cancel": bool, "source": str,
+# }
+BULK_JOBS = {}
+BULK_CANCEL_USERS = set()  # user_id -> cancel ALL their running jobs
+BULK_JOB_SEQ = 0
+# Max concurrent bulk jobs system-wide (protects flood + CPU)
+MAX_PARALLEL_BULKS = 1  # one bulk runs; further files queue and start when it finishes
+BULK_QUEUE = []  # overflow when at max parallel: [bot, chat_id, bundles, user_id, queue_msg_id, source]
 
 # Telegram HTML premium styling helpers (Bot API parse_mode=HTML)
 PARSE_HTML = "HTML"
@@ -225,22 +228,122 @@ def premium_progress(done, total, working, expired, errors, elapsed_s, cancelled
     return premium_box(title, lines)
 
 
+# Flood-control: Telegram RetryAfter + soft rate limit on edits
+_FLOOD_LOCK = threading.Lock()
+_LAST_EDIT_TS = {}  # (chat_id, message_id) -> monotonic ts
+_MIN_EDIT_INTERVAL = 3.0  # seconds between edits of the same message
+_MAX_FLOOD_SLEEP = 120  # never sleep more than this on one RetryAfter (log long bans)
+
+
+def _sleep_retry_after(exc, label="tg"):
+    """Sleep for RetryAfter.retry_after (capped). Returns True if we slept."""
+    try:
+        wait = float(getattr(exc, "retry_after", 0) or 0)
+    except Exception:
+        wait = 0
+    if wait <= 0:
+        return False
+    # Cap so a 16h ban does not freeze the whole process for 16h on one call.
+    # Long bans still require waiting the timer down; we just stop spinning.
+    sleep_for = min(wait, _MAX_FLOOD_SLEEP)
+    print("[!] {} flood: sleep {:.1f}s (telegram asked {:.1f}s)".format(label, sleep_for, wait))
+    time.sleep(sleep_for)
+    return True
+
+
+def _throttle_edit(chat_id, message_id):
+    """Enforce min interval between edits of the same message."""
+    key = (int(chat_id), int(message_id))
+    now = time.monotonic()
+    with _FLOOD_LOCK:
+        last = _LAST_EDIT_TS.get(key, 0.0)
+        gap = _MIN_EDIT_INTERVAL - (now - last)
+        if gap > 0:
+            time.sleep(gap)
+            now = time.monotonic()
+        _LAST_EDIT_TS[key] = now
+
+
 def tg_send(bot, chat_id, text, **kwargs):
     kwargs.setdefault("parse_mode", PARSE_HTML)
     kwargs.setdefault("disable_web_page_preview", True)
-    return bot.send_message(chat_id=chat_id, text=text, **kwargs)
+    for attempt in range(4):
+        try:
+            return bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        except RetryAfter as exc:
+            if attempt >= 3:
+                raise
+            _sleep_retry_after(exc, "tg_send")
+        except (NetworkError, TimedOut) as exc:
+            if attempt >= 3:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+    return None
 
 
 def tg_reply(update, text, **kwargs):
     kwargs.setdefault("parse_mode", PARSE_HTML)
     kwargs.setdefault("disable_web_page_preview", True)
-    return update.message.reply_text(text, **kwargs)
+    for attempt in range(4):
+        try:
+            return update.message.reply_text(text, **kwargs)
+        except RetryAfter as exc:
+            if attempt >= 3:
+                raise
+            _sleep_retry_after(exc, "tg_reply")
+        except (NetworkError, TimedOut) as exc:
+            if attempt >= 3:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+    return None
 
 
 def tg_edit(msg, text, **kwargs):
     kwargs.setdefault("parse_mode", PARSE_HTML)
     kwargs.setdefault("disable_web_page_preview", True)
-    return msg.edit_text(text, **kwargs)
+    chat_id = getattr(msg, "chat_id", None) or getattr(getattr(msg, "chat", None), "id", None)
+    message_id = getattr(msg, "message_id", None)
+    if chat_id is not None and message_id is not None:
+        _throttle_edit(chat_id, message_id)
+    for attempt in range(4):
+        try:
+            return msg.edit_text(text, **kwargs)
+        except RetryAfter as exc:
+            if attempt >= 3:
+                raise
+            _sleep_retry_after(exc, "tg_edit")
+        except (NetworkError, TimedOut) as exc:
+            if attempt >= 3:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+        except BadRequest as exc:
+            # message not modified / can't edit — not fatal
+            low = str(exc).lower()
+            if "message is not modified" in low or "message to edit not found" in low:
+                return None
+            raise
+    return None
+
+
+def tg_send_document(bot, chat_id, document, caption=None, **kwargs):
+    """Send document with RetryAfter backoff (bulk report path)."""
+    for attempt in range(4):
+        try:
+            return bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                caption=caption,
+                **kwargs
+            )
+        except RetryAfter as exc:
+            if attempt >= 3:
+                raise
+            _sleep_retry_after(exc, "tg_send_document")
+        except (NetworkError, TimedOut) as exc:
+            if attempt >= 3:
+                raise
+            time.sleep(2.0 * (attempt + 1))
+    return None
 _CREDITS_LOCK = threading.Lock()
 _MONGO_CLIENT = None
 _CREDITS_COL = None
@@ -895,7 +998,9 @@ def check_single_cookie(cookies):
                 r'"creditBalance"\s*:\s*"?(\d+)"?',
             ])
 
-            # Extra members: real slot count only (never force "1")
+            # Extra members — Netflix wraps numbers as {"fieldType":"Numeric","value":N}
+            # and plan features as availableFeatures[].type == "EXTRA_MEMBER".
+            # Old keys never matched, so every hit fell through to No / 0.
             combined_page = page
             em_page = ""
             try:
@@ -910,50 +1015,120 @@ def check_single_cookie(cookies):
                     combined_page = page + "\n" + em_page
             except Exception:
                 pass
+            try:
+                mem_resp = session.get(
+                    "https://www.netflix.com/account/membership",
+                    allow_redirects=True,
+                    timeout=REQUEST_TIMEOUT,
+                    proxies=request_proxies,
+                )
+                if mem_resp.status_code in (200, 302) and not is_netflix_login_url(mem_resp.url or ""):
+                    combined_page = combined_page + "\n" + (mem_resp.text or "")
+            except Exception:
+                pass
 
-            # available / remaining slots (prefer remaining)
-            extra_member_slots = _first_str(combined_page, [
-                r'"availableExtraMemberSlots"\s*:\s*"?(\d+)"?',
-                r'"remainingExtraMemberSlots"\s*:\s*"?(\d+)"?',
-                r'"extraMembersRemaining"\s*:\s*"?(\d+)"?',
-                r'"slotsRemaining"\s*:\s*"?(\d+)"?',
-                r'"extraMemberSlotsRemaining"\s*:\s*"?(\d+)"?',
-            ])
-            used_slots = _first_str(combined_page, [
-                r'"usedExtraMemberSlots"\s*:\s*"?(\d+)"?',
-                r'"currentExtraMembers"\s*:\s*"?(\d+)"?',
-                r'"activeExtraMembers"\s*:\s*"?(\d+)"?',
-                r'"extraMemberCount"\s*:\s*"?(\d+)"?',
-                r'"numberOfExtraMembers"\s*:\s*"?(\d+)"?',
-            ])
-            max_em = _first_str(combined_page, [
-                r'"maxExtraMembers"\s*:\s*"?(\d+)"?',
-                r'"extraMemberLimit"\s*:\s*"?(\d+)"?',
-                r'"extraMemberSlotCount"\s*:\s*"?(\d+)"?',
-                r'"extraMemberSlots"\s*:\s*"?(\d+)"?',
-            ])
-            if extra_member_slots is None and max_em is not None:
+            def _wrapped_num(text, keys):
+                pats = []
+                for key in keys:
+                    pats.append(
+                        r'"' + key + r'"\s*:\s*\{[^{}]{0,160}"value"\s*:\s*"?(-?\d+)"?'
+                    )
+                    pats.append(r'"' + key + r'"\s*:\s*"?(-?\d+)"?')
+                return _first_str(text, pats)
+
+            def _wrapped_bool(text, keys):
+                pats = []
+                for key in keys:
+                    pats.append(
+                        r'"' + key + r'"\s*:\s*\{[^{}]{0,160}"value"\s*:\s*(true|false)'
+                    )
+                    pats.append(r'"' + key + r'"\s*:\s*(true|false)')
+                return _first_bool(text, pats)
+
+            slot_keys_remaining = (
+                "availableExtraMemberSlots",
+                "remainingExtraMemberSlots",
+                "extraMembersRemaining",
+                "extraMemberSlotsRemaining",
+                "slotsRemaining",
+            )
+            slot_keys_used = (
+                "usedExtraMemberSlots",
+                "currentExtraMembers",
+                "activeExtraMembers",
+                "extraMemberCount",
+                "numberOfExtraMembers",
+                "numExtraMembers",
+            )
+            slot_keys_max = (
+                "maxExtraMemberCount",
+                "maxExtraMembers",
+                "extraMemberLimit",
+                "extraMemberSlotCount",
+                "extraMemberSlots",
+            )
+
+            extra_member_slots = _wrapped_num(combined_page, slot_keys_remaining)
+            used_slots = _wrapped_num(combined_page, slot_keys_used)
+            max_em = _wrapped_num(combined_page, slot_keys_max)
+
+            used_flags = len(re.findall(
+                r'"(?:isExtraMember|extraMember|isAddOnProfile)"\s*:\s*true',
+                combined_page,
+                flags=re.I,
+            ))
+            used_flags += len(re.findall(
+                r'"profileType"\s*:\s*"EXTRA_MEMBER"',
+                combined_page,
+                flags=re.I,
+            ))
+            if used_slots is None and used_flags > 0:
+                used_slots = str(used_flags)
+
+            feature_hit = bool(re.search(
+                r'"type"\s*:\s*"EXTRA_MEMBER"',
+                combined_page,
+            ))
+            show_em = _wrapped_bool(combined_page, (
+                "showExtraMemberSection",
+                "canAddExtraMember",
+                "canInviteExtraMember",
+                "hasExtraMemberSlots",
+                "extraMemberSupported",
+                "supportsExtraMember",
+            ))
+
+            if extra_member_slots is None and max_em is not None and used_slots is not None:
                 try:
-                    if used_slots is not None:
-                        extra_member_slots = str(max(0, int(max_em) - int(used_slots)))
-                    else:
-                        # max alone is capacity, not "remaining" — only use if no better signal
-                        extra_member_slots = None
+                    extra_member_slots = str(max(0, int(max_em) - int(used_slots)))
                 except Exception:
                     extra_member_slots = None
+            # capacity is what buyers mean by "slots" when remaining isn't published
+            if extra_member_slots is None and max_em is not None:
+                extra_member_slots = str(max_em)
 
-            # Extra Members Yes only when account actually has extra members in use
-            # Extra Member Slots = remaining available slots (0 = none left / none found)
             extra_members = False
             try:
                 if used_slots is not None and int(used_slots) > 0:
                     extra_members = True
             except Exception:
                 pass
-            # do not set Yes from showExtraMemberSection / remaining slots alone
+            if not extra_members and feature_hit:
+                extra_members = True
+            if not extra_members and show_em is True:
+                extra_members = True
+            try:
+                if not extra_members and max_em is not None and int(max_em) > 0:
+                    extra_members = True
+                if not extra_members and extra_member_slots is not None and int(extra_member_slots) > 0:
+                    extra_members = True
+            except Exception:
+                pass
 
+            # unknown stays "—", never a fake 0
             if extra_member_slots is None:
-                extra_member_slots = "0"
+                extra_member_slots = "0" if (show_em is False and not feature_hit) else "—"
+
 
             # sensible defaults when Netflix omits keys but membership is clear
             if membership == "CURRENT_MEMBER":
@@ -1110,9 +1285,10 @@ def format_report(result):
     body.append("· Partner Billed " + h_code(_yn(result.get("partner_billed"))))
     body.append("· Password       " + h_code(result.get("password_status") or "—"))
 
-    footer = None
+    brand = "Checked by @netflix_checker_token_bot"
+    footer = brand
     if result.get("credits_remaining") is not None:
-        footer = "Credits remaining: {}".format(result.get("credits_remaining"))
+        footer = brand + " · Credits remaining: {}".format(result.get("credits_remaining"))
     return premium_ok("Cookie is Valid", body, footer=footer)
 
 
@@ -1141,6 +1317,7 @@ def format_bulk_block(result, source="batch"):
     lines.append("✅ Status      : " + status)
     lines.append("📥 Source      : " + source)
     lines.append("📅 Timestamp   : " + ts)
+    lines.append("🤖 Checked by  : @netflix_checker_token_bot")
     if token:
         lines.append("🔗 PC Login    : " + pc)
         lines.append("🔗 Mobile Login: " + mobile)
@@ -1270,11 +1447,21 @@ def reply_result(status_msg, result, update, context):
         touch_user(update, action="check_"+str(st or "unknown"))
     except Exception:
         pass
-    if result["status"] == "working":
+
+    def _safe_show(text):
         try:
-            tg_edit(status_msg, format_report(result))
-        except Exception:
-            status_msg.edit_text(format_report(result), parse_mode=PARSE_HTML, disable_web_page_preview=True)
+            tg_edit(status_msg, text)
+            return
+        except Exception as exc:
+            print("[!] reply_result edit failed: {}".format(exc))
+        # last resort: new message (still flood-aware via tg_reply)
+        try:
+            tg_reply(update, text)
+        except Exception as exc2:
+            print("[!] reply_result send failed: {}".format(exc2))
+
+    if result["status"] == "working":
+        _safe_show(format_report(result))
         return
     if result["status"] == "expired":
         msg = premium_warn(
@@ -1285,10 +1472,7 @@ def reply_result(status_msg, result, update, context):
                 h_i("This cookie no longer grants access."),
             ],
         )
-        try:
-            tg_edit(status_msg, msg)
-        except Exception:
-            status_msg.edit_text(msg, parse_mode=PARSE_HTML)
+        _safe_show(msg)
         return
     msg = premium_err(
         "Check Failed",
@@ -1298,10 +1482,7 @@ def reply_result(status_msg, result, update, context):
             h_i("Retry with a fresh cookie export."),
         ],
     )
-    try:
-        tg_edit(status_msg, msg)
-    except Exception:
-        status_msg.edit_text(msg, parse_mode=PARSE_HTML)
+    _safe_show(msg)
 
 
 
@@ -1641,9 +1822,11 @@ def cmd_bulk(update, context):
                 "Mode · " + h_bold("Bulk"),
                 "Credits · " + h_code(bal_s),
                 "",
-                "Send file / zip / multi-cookie paste.",
+                "Send one or many files / zips / pastes.",
+                "First file starts now; the rest queue and run one after another.",
                 "1 credit per cookie checked.",
-                "Live progress bar · working-only .txt report.",
+                "Live progress · working-only .txt report.",
+                "Cancel mid-run → partial report of whatever finished (33%, 50%, …).",
             ],
         ),
         reply_markup=main_keyboard(update.effective_user.id),
@@ -1655,7 +1838,7 @@ def status(update, context):
     bal = get_credits(uid)
     bal_s = "unlimited (admin)" if is_admin(uid) else str(bal)
     with BULK_LOCK:
-        running = BULK_RUNNING
+        running = len(BULK_JOBS)
         qlen = len(BULK_QUEUE)
     tg_reply(
         update,
@@ -1665,7 +1848,7 @@ def status(update, context):
                 "Mode · " + h_code(get_mode(uid) or "idle"),
                 "Credits · " + h_code(bal_s),
                 "Proxies · " + h_code(str(len(VALID_PROXIES))),
-                "Bulk · " + h_code("running" if running else "idle"),
+                "Bulk jobs · " + h_code("{}/{}".format(running, MAX_PARALLEL_BULKS)),
                 "Queue · " + h_code(str(qlen)),
             ],
         ),
@@ -1828,8 +2011,15 @@ def run_single(update, context, data):
     reply_result(status_msg, result, update, context)
 
 
+def _next_job_id():
+    global BULK_JOB_SEQ
+    with BULK_LOCK:
+        BULK_JOB_SEQ += 1
+        return "B{}".format(BULK_JOB_SEQ)
+
+
 def _notify_queue_positions():
-    """Rewrite every waiting user's queue message so positions shift (3 -> 2 -> 1)."""
+    """Rewrite every waiting user's queue message so positions shift."""
     with BULK_LOCK:
         snapshot = list(BULK_QUEUE)
     for i, item in enumerate(snapshot, 1):
@@ -1847,7 +2037,7 @@ def _notify_queue_positions():
                     "Queued bulk",
                     [
                         "Position · " + h_code(str(i)),
-                        "Updates when a job ahead finishes.",
+                        "Updates when a slot opens.",
                         "Cancel · " + h_code("/cancel"),
                     ],
                 ),
@@ -1858,20 +2048,104 @@ def _notify_queue_positions():
             pass
 
 
-def _progress_text(done, total, valid, expired, errors, skipped, seconds, cancelled=False, thread_error=None, final=False):
+def _progress_text(done, total, valid, expired, errors, skipped, seconds, cancelled=False, thread_error=None, final=False, job_id=None, source=None):
     text = premium_progress(
         done, total, valid, expired, errors, seconds, cancelled=cancelled, final=final
     )
+    extra = []
+    if job_id:
+        extra.append("🆔 Job · " + h_code(str(job_id)))
+    if source:
+        extra.append("📥 File · " + h_code(str(source)[:40]))
     if skipped:
-        text += "\n⏭️ Skipped · " + h_code(str(skipped))
+        extra.append("⏭️ Skipped · " + h_code(str(skipped)))
+    if extra:
+        text += "\n" + "\n".join(extra)
     if thread_error:
         text += "\n\n⚠️ " + h_code(str(thread_error)[:300])
     return text
 
 
-def run_bulk_job(bot, chat_id, bundles, user_id):
-    global BULK_RUNNING, BULK_ACTIVE_USER, BULK_ACTIVE_CHAT, BULK_ACTIVE_BOT
-    global BULK_ACTIVE_START, BULK_ACTIVE_TOTAL
+def _send_bulk_report(bot, chat_id, blocks, working, expired, errors, skipped, taken, cancelled, last_done, total, source="batch", job_id=None):
+    """Always send partial/full working-cookie report when there is anything to ship."""
+    if not blocks:
+        if cancelled:
+            try:
+                pct = int(100.0 * last_done / max(total, 1))
+                tg_send(
+                    bot,
+                    chat_id,
+                    premium_warn(
+                        "Bulk cancelled — no working cookies yet",
+                        [
+                            "Job · " + h_code(str(job_id or "—")),
+                            "Progress · " + h_code("{}/{} ({}%)".format(last_done, total, pct)),
+                            "Expired · " + h_code(str(expired)),
+                            "Error · " + h_code(str(errors)),
+                            "Time · " + h_code("{:.2f}s".format(taken)),
+                        ],
+                    ),
+                )
+            except Exception:
+                pass
+        return
+
+    pct = int(100.0 * last_done / max(total, 1))
+    header = (
+        "Netflix Bulk Report{}\n"
+        "Checked by @netflix_checker_token_bot\n"
+        "Working: {} | Expired: {} | Error: {} | Skipped: {}\n"
+        "Progress: {}/{} ({}%){}\n"
+        "Time Taken: {:.2f}s\n"
+        "Source: {}\n"
+        "Generated: {}\n\n"
+    ).format(
+        " (PARTIAL — cancelled)" if cancelled else "",
+        working,
+        expired,
+        errors,
+        skipped,
+        last_done,
+        total,
+        pct,
+        " — stopped early" if cancelled else "",
+        taken,
+        source or "batch",
+        datetime.now(timezone.utc).isoformat(),
+    )
+    body = header + "\n".join(blocks)
+    body = body.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
+    bio = io.BytesIO(body.encode("utf-8", errors="replace"))
+    if cancelled:
+        bio.name = "netflix_bulk_partial_{}pct.txt".format(pct)
+        caption = "Partial report · {}% · working: {} · cancelled · {:.2f}s".format(
+            pct, working, taken
+        )
+    else:
+        bio.name = "netflix_bulk_report.txt"
+        caption = "Bulk done · working only: {} · {:.2f}s".format(working, taken)
+    try:
+        try:
+            bio.seek(0)
+        except Exception:
+            pass
+        tg_send_document(bot, chat_id, bio, caption=caption)
+    except Exception as exc:
+        print("[!] bulk file send: {}".format(exc))
+        try:
+            tg_send(
+                bot,
+                chat_id,
+                premium_err("Report send failed", [h_code(str(exc)[:200])]),
+            )
+        except Exception:
+            pass
+
+
+def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None):
+    """One bulk job. Multiple jobs can run in parallel (different users or same user multi-file)."""
+    if not job_id:
+        job_id = _next_job_id()
     total = len(bundles)
     working = 0
     expired = 0
@@ -1882,60 +2156,98 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
     cancelled = False
     thread_error = None
     t0 = time.time()
-    next_job = None
+    source = (source or "batch")[:80]
+
     with BULK_LOCK:
-        BULK_ACTIVE_USER = user_id
-        BULK_ACTIVE_CHAT = chat_id
-        BULK_ACTIVE_BOT = bot
-        BULK_ACTIVE_START = t0
-        BULK_ACTIVE_TOTAL = total
+        BULK_JOBS[job_id] = {
+            "job_id": job_id,
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "bot": bot,
+            "total": total,
+            "done": 0,
+            "working": 0,
+            "expired": 0,
+            "errors": 0,
+            "skipped": 0,
+            "start": t0,
+            "cancel": False,
+            "source": source,
+        }
 
     def elapsed():
         return time.time() - t0
+
+    def user_cancelled():
+        with BULK_LOCK:
+            if user_id in BULK_CANCEL_USERS:
+                return True
+            job = BULK_JOBS.get(job_id) or {}
+            return bool(job.get("cancel"))
 
     try:
         msg = tg_send(
             bot,
             chat_id,
-            _progress_text(0, total, 0, 0, 0, 0, 0.0),
+            _progress_text(
+                0, total, 0, 0, 0, 0, 0.0,
+                job_id=job_id, source=source,
+            ),
         )
-        progress_id = msg.message_id
+        progress_id = msg.message_id if msg else None
     except Exception as exc:
         progress_id = None
         print("[!] bulk progress send failed: {}".format(exc))
 
+    last_progress_edit = [0.0]
+
     def edit_progress(done, final=False):
         if not progress_id:
             return
-        try:
-            bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=progress_id,
-                text=_progress_text(
-                    done,
-                    total,
-                    working,
-                    expired,
-                    errors,
-                    skipped,
-                    elapsed(),
-                    cancelled=cancelled,
-                    thread_error=thread_error,
-                    final=final,
-                ),
-                parse_mode=PARSE_HTML,
-                disable_web_page_preview=True,
-            )
-        except Exception as exc:
-            print("[!] bulk progress edit: {}".format(exc))
+        now = time.monotonic()
+        if not final and (now - last_progress_edit[0]) < 4.0:
+            return
+        last_progress_edit[0] = now
+        text = _progress_text(
+            done,
+            total,
+            working,
+            expired,
+            errors,
+            skipped,
+            elapsed(),
+            cancelled=cancelled,
+            thread_error=thread_error,
+            final=final,
+            job_id=job_id,
+            source=source,
+        )
+        for attempt in range(4):
+            try:
+                bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=progress_id,
+                    text=text,
+                    parse_mode=PARSE_HTML,
+                    disable_web_page_preview=True,
+                )
+                return
+            except RetryAfter as exc:
+                print("[!] bulk progress edit: Flood control exceeded. Retry in {} seconds".format(
+                    getattr(exc, "retry_after", "?")))
+                if attempt >= 3:
+                    return
+                _sleep_retry_after(exc, "bulk_progress")
+            except Exception as exc:
+                print("[!] bulk progress edit: {}".format(exc))
+                return
 
     last_done = 0
     try:
         for idx, cookies in enumerate(bundles, 1):
-            with BULK_LOCK:
-                if user_id in BULK_CANCEL_USERS:
-                    cancelled = True
-                    break
+            if user_cancelled():
+                cancelled = True
+                break
             try:
                 ok, bal = take_credit(user_id)
             except Exception as exc:
@@ -1951,6 +2263,7 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                         premium_warn(
                             "Out of credits",
                             [
+                                "Job · " + h_code(str(job_id)),
                                 "Stopped at · " + h_code("{}/{}".format(idx - 1, total)),
                                 "Balance · " + h_code("0"),
                                 "Remaining cookies skipped.",
@@ -1967,7 +2280,7 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 st = result.get("status")
                 if st == "working":
                     working += 1
-                    blocks.append(format_bulk_block(result, source="batch"))
+                    blocks.append(format_bulk_block(result, source=source))
                 elif st == "expired":
                     expired += 1
                 else:
@@ -1977,6 +2290,14 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 thread_error = str(exc)
                 print("[!] bulk cookie error: {}".format(exc))
             last_done = idx
+            with BULK_LOCK:
+                job = BULK_JOBS.get(job_id)
+                if job is not None:
+                    job["done"] = last_done
+                    job["working"] = working
+                    job["expired"] = expired
+                    job["errors"] = errors
+                    job["skipped"] = skipped
             edit_progress(idx)
     except Exception as exc:
         thread_error = str(exc)
@@ -1984,61 +2305,50 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         print("[!] bulk thread error: {}".format(exc))
 
     taken = elapsed()
-    edit_progress(last_done if cancelled else (working + expired + errors), final=True)
+    edit_progress(last_done if cancelled else max(last_done, working + expired + errors), final=True)
 
+    # Cancel summary card
     if cancelled:
         try:
+            pct = int(100.0 * last_done / max(total, 1))
             tg_send(
                 bot,
                 chat_id,
                 premium_warn(
                     "Bulk cancelled",
                     [
-                        "Checked · " + h_code("{}/{}".format(last_done, total)),
+                        "Job · " + h_code(str(job_id)),
+                        "Progress · " + h_code("{}/{} ({}%)".format(last_done, total, pct)),
                         "Valid · " + h_code(str(working)),
                         "Expired · " + h_code(str(expired)),
                         "Error · " + h_code(str(errors)),
                         "Time · " + h_code("{:.2f}s".format(taken)),
+                        "",
+                        h_i("Partial report of working cookies is attached if any were found."),
                     ],
                 ),
             )
         except Exception:
             pass
 
-    if blocks:
-        header = (
-            "Netflix Bulk Report\n"
-            "Working: {} | Expired: {} | Error: {} | Skipped: {}\n"
-            "Time Taken: {:.2f}s\n"
-            "Generated: {}\n\n"
-        ).format(
-            working,
-            expired,
-            errors,
-            skipped,
-            taken,
-            datetime.now(timezone.utc).isoformat(),
-        )
-        body = header + "\n".join(blocks)
-        body = body.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="replace")
-        bio = io.BytesIO(body.encode("utf-8", errors="replace"))
-        bio.name = "netflix_bulk_report.txt"
-        caption = "Bulk done · working only: {}{} · {:.2f}s".format(
-            working, " (cancelled)" if cancelled else "", taken
-        )
-        try:
-            bot.send_document(chat_id=chat_id, document=bio, caption=caption)
-        except Exception as exc:
-            print("[!] bulk file send: {}".format(exc))
-            try:
-                tg_send(
-                    bot,
-                    chat_id,
-                    premium_err("Report send failed", [h_code(str(exc)[:200])]),
-                )
-            except Exception:
-                pass
-    elif not cancelled:
+    # ALWAYS ship report of whatever completed (full or partial on cancel)
+    _send_bulk_report(
+        bot,
+        chat_id,
+        blocks,
+        working,
+        expired,
+        errors,
+        skipped,
+        taken,
+        cancelled,
+        last_done,
+        total,
+        source=source,
+        job_id=job_id,
+    )
+
+    if not blocks and not cancelled:
         try:
             tg_send(
                 bot,
@@ -2046,6 +2356,7 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 premium_warn(
                     "Bulk finished",
                     [
+                        "Job · " + h_code(str(job_id)),
                         "Working cookies · " + h_code("0"),
                         "Time · " + h_code("{:.2f}s".format(taken)),
                     ],
@@ -2054,29 +2365,20 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
         except Exception:
             pass
 
+    # cleanup + start next queued job if any
+    next_job = None
     try:
         with BULK_LOCK:
-            BULK_RUNNING = False
-            BULK_ACTIVE_USER = None
-            BULK_ACTIVE_CHAT = None
-            BULK_ACTIVE_BOT = None
-            BULK_ACTIVE_START = None
-            BULK_ACTIVE_TOTAL = 0
-            BULK_CANCEL_USERS.discard(user_id)
-            if BULK_QUEUE:
+            BULK_JOBS.pop(job_id, None)
+            # only clear user cancel flag when THIS user has no more running jobs
+            still = any(j.get("user_id") == user_id for j in BULK_JOBS.values())
+            if not still:
+                BULK_CANCEL_USERS.discard(user_id)
+            if BULK_QUEUE and len(BULK_JOBS) < MAX_PARALLEL_BULKS:
                 next_job = BULK_QUEUE.pop(0)
-                BULK_RUNNING = True
-                BULK_ACTIVE_USER = next_job[3]
     except Exception as exc:
-        print("[!] bulk queue advance failed: {}".format(exc))
-        BULK_RUNNING = False
-        BULK_ACTIVE_USER = None
-        BULK_ACTIVE_CHAT = None
-        BULK_ACTIVE_BOT = None
-        BULK_ACTIVE_START = None
-        BULK_ACTIVE_TOTAL = 0
+        print("[!] bulk cleanup failed: {}".format(exc))
         next_job = None
-        BULK_CANCEL_USERS.discard(user_id)
 
     try:
         _notify_queue_positions()
@@ -2086,9 +2388,15 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
     if next_job:
         nbot, nchat, nbundles, nuid = next_job[0], next_job[1], next_job[2], next_job[3]
         nmid = next_job[4] if len(next_job) >= 5 else None
+        nsource = next_job[5] if len(next_job) >= 6 else "batch"
+        njob = _next_job_id()
         started_note = premium_info(
             "Queued bulk starting",
-            ["Cookies · " + h_code(str(len(nbundles)))],
+            [
+                "Job · " + h_code(njob),
+                "Cookies · " + h_code(str(len(nbundles))),
+                "File · " + h_code(str(nsource)[:40]),
+            ],
         )
         if nmid:
             try:
@@ -2109,14 +2417,19 @@ def run_bulk_job(bot, chat_id, bundles, user_id):
                 tg_send(nbot, nchat, started_note)
             except Exception:
                 pass
-        t = threading.Thread(target=run_bulk_job, args=(nbot, nchat, nbundles, nuid))
+        t = threading.Thread(
+            target=run_bulk_job,
+            args=(nbot, nchat, nbundles, nuid),
+            kwargs={"source": nsource, "job_id": njob},
+        )
         t.daemon = True
         t.start()
 
 
-def enqueue_bulk(bot, chat_id, bundles, user_id):
-    global BULK_RUNNING, BULK_ACTIVE_USER
+def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
+    """Start bulk immediately if under parallel cap; otherwise queue."""
     need = len(bundles or [])
+    source = (source or "batch")[:80]
     if need <= 0:
         try:
             tg_send(bot, chat_id, premium_err("No cookies", ["Nothing to check in that payload."]))
@@ -2143,9 +2456,13 @@ def enqueue_bulk(bot, chat_id, bundles, user_id):
             except Exception:
                 pass
             return
+
+    job_id = _next_job_id()
+    start_now = False
     with BULK_LOCK:
-        if BULK_RUNNING:
-            item = [bot, chat_id, bundles, user_id, None]
+        running = len(BULK_JOBS)
+        if running >= MAX_PARALLEL_BULKS:
+            item = [bot, chat_id, bundles, user_id, None, source]
             BULK_QUEUE.append(item)
             pos = len(BULK_QUEUE)
             try:
@@ -2157,39 +2474,69 @@ def enqueue_bulk(bot, chat_id, bundles, user_id):
                         [
                             "Position · " + h_code(str(pos)),
                             "Cookies · " + h_code(str(need)),
-                            "Updates when a job ahead finishes.",
+                            "File · " + h_code(source),
+                            "Another bulk is running — this one starts when it finishes.",
                             "Cancel · " + h_code("/cancel"),
                         ],
                     ),
                 )
-                item[4] = m.message_id
+                item[4] = m.message_id if m else None
             except Exception:
                 pass
             return
-        BULK_RUNNING = True
-        BULK_ACTIVE_USER = user_id
-    t = threading.Thread(target=run_bulk_job, args=(bot, chat_id, bundles, user_id))
-    t.daemon = True
-    t.start()
+        start_now = True
+
+    if start_now:
+        try:
+            tg_send(
+                bot,
+                chat_id,
+                premium_info(
+                    "Bulk started",
+                    [
+                        "Job · " + h_code(job_id),
+                        "Cookies · " + h_code(str(need)),
+                        "File · " + h_code(source),
+                        "Send more files anytime — they queue and run one after another.",
+                        "Cancel · " + h_code("/cancel") + " stops your job + sends a partial report of what finished.",
+                    ],
+                ),
+            )
+        except Exception:
+            pass
+        t = threading.Thread(
+            target=run_bulk_job,
+            args=(bot, chat_id, bundles, user_id),
+            kwargs={"source": source, "job_id": job_id},
+        )
+        t.daemon = True
+        t.start()
 
 
 def cmd_cancel(update, context):
+    """Cancel ALL running + queued bulks for this user. Each running job ships partial report."""
     uid = update.effective_user.id
-    mine = []
+    mine_queue = []
+    running_count = 0
     with BULK_LOCK:
-        hit_active = BULK_ACTIVE_USER == uid
-        mine = [item for item in BULK_QUEUE if len(item) >= 4 and item[3] == uid]
-        if mine:
-            BULK_QUEUE[:] = [item for item in BULK_QUEUE if not (len(item) >= 4 and item[3] == uid)]
-        if hit_active:
+        for job in BULK_JOBS.values():
+            if job.get("user_id") == uid:
+                job["cancel"] = True
+                running_count += 1
+        if running_count:
             BULK_CANCEL_USERS.add(uid)
-    if not hit_active and not mine:
+        mine_queue = [item for item in BULK_QUEUE if len(item) >= 4 and item[3] == uid]
+        if mine_queue:
+            BULK_QUEUE[:] = [item for item in BULK_QUEUE if not (len(item) >= 4 and item[3] == uid)]
+
+    if not running_count and not mine_queue:
         tg_reply(
             update,
             premium_info("Nothing to cancel", ["No bulk running or queued for you."]),
         )
         return
-    for item in mine:
+
+    for item in mine_queue:
         if len(item) < 5 or not item[4]:
             continue
         qbot, qchat, qmid = item[0], item[1], item[4]
@@ -2207,12 +2554,13 @@ def cmd_cancel(update, context):
         _notify_queue_positions()
     except Exception:
         pass
+
     body = []
-    if hit_active:
-        body.append("Running bulk stops after the current cookie.")
-        body.append("You will get a cancelled summary.")
-    if mine:
-        body.append("Removed " + h_code(str(len(mine))) + " queued job(s).")
+    if running_count:
+        body.append("Stopping " + h_code(str(running_count)) + " running job(s) after current cookie.")
+        body.append("Each job will send a " + h_bold("partial report") + " of whatever finished (e.g. 33%, 50%).")
+    if mine_queue:
+        body.append("Removed " + h_code(str(len(mine_queue))) + " queued job(s).")
     tg_reply(update, premium_ok("Cancel received", body))
 
 
@@ -2238,20 +2586,28 @@ def cmd_live_bulks(update, context):
     now = time.time()
     body = []
     with BULK_LOCK:
-        active_uid = BULK_ACTIVE_USER
-        active_chat = BULK_ACTIVE_CHAT
-        active_start = BULK_ACTIVE_START
-        active_total = BULK_ACTIVE_TOTAL
+        jobs = list(BULK_JOBS.values())
         queue_snap = list(BULK_QUEUE)
         cancelling = set(BULK_CANCEL_USERS)
-    if active_uid is not None:
-        elapsed = _fmt_elapsed(now - active_start) if active_start else "—"
-        flag = " · cancel pending" if active_uid in cancelling else ""
-        body.append(h_bold("RUNNING" + flag))
-        body.append("· user_id  " + h_code(str(active_uid)))
-        body.append("· chat_id  " + h_code(str(active_chat)))
-        body.append("· cookies  " + h_code(str(active_total)))
-        body.append("· elapsed  " + h_code(elapsed))
+    if jobs:
+        body.append(h_bold("RUNNING") + " · " + h_code(str(len(jobs))) + " / " + h_code(str(MAX_PARALLEL_BULKS)))
+        for job in jobs:
+            uid = job.get("user_id")
+            flag = " · cancel pending" if uid in cancelling or job.get("cancel") else ""
+            elapsed = _fmt_elapsed(now - job.get("start", now))
+            body.append(
+                "· {} user {} · {}/{} · {}{}".format(
+                    h_code(str(job.get("job_id"))),
+                    h_code(str(uid)),
+                    h_code(str(job.get("done", 0))),
+                    h_code(str(job.get("total", 0))),
+                    h_code(elapsed),
+                    flag,
+                )
+            )
+            src = job.get("source") or ""
+            if src:
+                body.append("  file " + h_code(str(src)[:36]))
         body.append("")
     else:
         body.append(h_bold("RUNNING") + " · none")
@@ -2262,9 +2618,10 @@ def cmd_live_bulks(update, context):
             qchat = item[1] if len(item) > 1 else "?"
             quid = item[3] if len(item) > 3 else "?"
             qn = len(item[2]) if len(item) > 2 and item[2] is not None else "?"
+            qsrc = item[5] if len(item) > 5 else ""
             body.append(
-                "#{}. user {} · chat {} · cookies {}".format(
-                    i, h_code(str(quid)), h_code(str(qchat)), h_code(str(qn))
+                "#{}. user {} · chat {} · cookies {} · {}".format(
+                    i, h_code(str(quid)), h_code(str(qchat)), h_code(str(qn)), h_code(str(qsrc)[:24])
                 )
             )
         body.append("")
@@ -2272,7 +2629,7 @@ def cmd_live_bulks(update, context):
         body.append(h_bold("QUEUE") + " · empty")
         body.append("")
     body.append("Force cancel · " + h_code("/forcecancel <user_id>"))
-    body.append(h_i("Target user is notified."))
+    body.append(h_i("Target user is notified. Partial reports still ship."))
     tg_reply(
         update,
         premium_info("Live bulk board", body),
@@ -2302,15 +2659,19 @@ def cmd_forcecancel(update, context):
 
     notify_bot = None
     notify_chat = None
-    hit_active = False
+    running_count = 0
     removed_q = 0
 
     with BULK_LOCK:
-        if BULK_ACTIVE_USER == target:
-            hit_active = True
+        for job in BULK_JOBS.values():
+            if job.get("user_id") == target:
+                job["cancel"] = True
+                running_count += 1
+                if notify_bot is None:
+                    notify_bot = job.get("bot")
+                    notify_chat = job.get("chat_id")
+        if running_count:
             BULK_CANCEL_USERS.add(target)
-            notify_bot = BULK_ACTIVE_BOT
-            notify_chat = BULK_ACTIVE_CHAT
         kept = []
         for item in BULK_QUEUE:
             if len(item) >= 4 and item[3] == target:
@@ -2336,7 +2697,7 @@ def cmd_forcecancel(update, context):
                 kept.append(item)
         BULK_QUEUE[:] = kept
 
-    if not hit_active and removed_q == 0:
+    if not running_count and removed_q == 0:
         tg_reply(
             update,
             premium_info(
@@ -2348,10 +2709,13 @@ def cmd_forcecancel(update, context):
 
     if notify_bot is not None and notify_chat is not None:
         try:
-            if hit_active:
+            if running_count:
                 msg = premium_warn(
                     "Bulk cancelled by admin",
-                    ["Running job stops after the current cookie."],
+                    [
+                        "Stopping " + h_code(str(running_count)) + " job(s).",
+                        "Partial reports of completed cookies will still be sent.",
+                    ],
                 )
             else:
                 msg = premium_warn(
@@ -2368,8 +2732,8 @@ def cmd_forcecancel(update, context):
         pass
 
     body = ["user_id · " + h_code(str(target))]
-    if hit_active:
-        body.append("Running job marked stop.")
+    if running_count:
+        body.append("Marked " + h_code(str(running_count)) + " running job(s) stop.")
     if removed_q:
         body.append("Removed " + h_code(str(removed_q)) + " queued job(s).")
     body.append("User notified.")
@@ -2483,8 +2847,16 @@ def handle_document(update, context):
         return
 
     if mode == "bulk":
-        USER_MODE[uid] = None
-        enqueue_bulk(context.bot, update.effective_chat.id, bundles, update.effective_user.id)
+        # stay in bulk mode so user can send multiple files back-to-back;
+        # first runs now, further files queue
+        src_name = filename or "upload"
+        enqueue_bulk(
+            context.bot,
+            update.effective_chat.id,
+            bundles,
+            update.effective_user.id,
+            source=src_name,
+        )
         return
 
     USER_MODE[uid] = None
@@ -2611,8 +2983,14 @@ def handle_text(update, context):
         if not bundles:
             tg_reply(update, premium_err("Parse failed", ["Could not parse cookies from text."]))
             return
-        USER_MODE[uid] = None
-        enqueue_bulk(context.bot, update.effective_chat.id, bundles, update.effective_user.id)
+        # stay in bulk mode for more pastes/files
+        enqueue_bulk(
+            context.bot,
+            update.effective_chat.id,
+            bundles,
+            update.effective_user.id,
+            source="paste",
+        )
         return
 
     USER_MODE[uid] = None
@@ -2689,6 +3067,20 @@ def main():
     dp.add_handler(CommandHandler("forcecancel", cmd_forcecancel))
     dp.add_handler(MessageHandler(Filters.document, handle_document))
     dp.add_handler(MessageHandler(Filters.text & ~Filters.command, handle_text))
+
+    def _error_handler(update, context):
+        err = context.error
+        if isinstance(err, RetryAfter):
+            wait = getattr(err, "retry_after", 0)
+            print("[!] dispatcher RetryAfter: sleep up to {:.0f}s".format(min(float(wait or 0), _MAX_FLOOD_SLEEP)))
+            _sleep_retry_after(err, "dispatcher")
+            return
+        if isinstance(err, (NetworkError, TimedOut)):
+            print("[!] dispatcher network: {}".format(err))
+            return
+        print("[!] dispatcher error: {!r}".format(err))
+
+    dp.add_error_handler(_error_handler)
     updater.start_polling()
     updater.idle()
 
