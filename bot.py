@@ -3,7 +3,6 @@
 Netflix Cookie Checker Telegram Bot
 python-telegram-bot v13 + Python 3.7
 
-
 """
 
 from __future__ import print_function
@@ -29,7 +28,8 @@ urllib3.disable_warnings(InsecureRequestWarning)
 from bs4 import BeautifulSoup
 from http.client import RemoteDisconnected
 from requests.exceptions import ConnectionError, RequestException
-from telegram.ext import Updater, CommandHandler, MessageHandler, Filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Updater, CommandHandler, MessageHandler, CallbackQueryHandler, Filters
 from telegram.error import (
     NetworkError,
     TimedOut,
@@ -143,7 +143,8 @@ BULK_CANCEL_USERS = set()  # user_id -> cancel ALL their running jobs
 BULK_JOB_SEQ = 0
 # Max concurrent bulk jobs system-wide (protects flood + CPU)
 MAX_PARALLEL_BULKS = 1  # one bulk runs; further files queue and start when it finishes
-BULK_QUEUE = []  # overflow when at max parallel: [bot, chat_id, bundles, user_id, queue_msg_id, source]
+BULK_QUEUE = []  # overflow: list of dicts {queue_id, bot, chat_id, bundles, user_id, username, queue_msg_id, source}
+BULK_QUEUE_SEQ = 0
 
 # Telegram HTML premium styling helpers (Bot API parse_mode=HTML)
 PARSE_HTML = "HTML"
@@ -1739,6 +1740,7 @@ def main_keyboard(user_id=None):
         rows.append(
             [
                 {"text": "📡 Live Bulks", "style": "danger"},
+                {"text": "🛑 Cancel All Bulk", "style": "danger"},
             ]
         )
     return {
@@ -2018,16 +2020,46 @@ def _next_job_id():
         return "B{}".format(BULK_JOB_SEQ)
 
 
+def _next_queue_id():
+    global BULK_QUEUE_SEQ
+    with BULK_LOCK:
+        BULK_QUEUE_SEQ += 1
+        return "Q{}".format(BULK_QUEUE_SEQ)
+
+
+def _uname(username, user_id):
+    """Display @name or id fallback."""
+    u = (username or "").strip().lstrip("@")
+    if u:
+        return "@" + u
+    return str(user_id)
+
+
+def _queue_item(bot, chat_id, bundles, user_id, username, source, queue_msg_id=None, queue_id=None):
+    return {
+        "queue_id": queue_id or _next_queue_id(),
+        "bot": bot,
+        "chat_id": chat_id,
+        "bundles": bundles,
+        "user_id": user_id,
+        "username": (username or "").strip().lstrip("@"),
+        "queue_msg_id": queue_msg_id,
+        "source": (source or "batch")[:80],
+    }
+
+
 def _notify_queue_positions():
     """Rewrite every waiting user's queue message so positions shift."""
     with BULK_LOCK:
         snapshot = list(BULK_QUEUE)
     for i, item in enumerate(snapshot, 1):
-        if not isinstance(item, (list, tuple)) or len(item) < 5:
+        if not isinstance(item, dict):
             continue
-        qbot, qchat = item[0], item[1]
-        qmid = item[4]
-        if not qmid:
+        qbot = item.get("bot")
+        qchat = item.get("chat_id")
+        qmid = item.get("queue_msg_id")
+        qid = item.get("queue_id") or "?"
+        if not qbot or not qmid:
             continue
         try:
             qbot.edit_message_text(
@@ -2036,9 +2068,11 @@ def _notify_queue_positions():
                 text=premium_info(
                     "Queued bulk",
                     [
+                        "Queue id · " + h_code(str(qid)),
                         "Position · " + h_code(str(i)),
                         "Updates when a slot opens.",
-                        "Cancel · " + h_code("/cancel"),
+                        "Cancel this · " + h_code("/cancelq " + str(qid)),
+                        "Cancel all yours · " + h_code("/cancel"),
                     ],
                 ),
                 parse_mode=PARSE_HTML,
@@ -2142,7 +2176,7 @@ def _send_bulk_report(bot, chat_id, blocks, working, expired, errors, skipped, t
             pass
 
 
-def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None):
+def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None, username=""):
     """One bulk job. Multiple jobs can run in parallel (different users or same user multi-file)."""
     if not job_id:
         job_id = _next_job_id()
@@ -2157,11 +2191,13 @@ def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None):
     thread_error = None
     t0 = time.time()
     source = (source or "batch")[:80]
+    username = (username or "").strip().lstrip("@")
 
     with BULK_LOCK:
         BULK_JOBS[job_id] = {
             "job_id": job_id,
             "user_id": user_id,
+            "username": username,
             "chat_id": chat_id,
             "bot": bot,
             "total": total,
@@ -2386,14 +2422,25 @@ def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None):
         print("[!] queue notify failed: {}".format(exc))
 
     if next_job:
-        nbot, nchat, nbundles, nuid = next_job[0], next_job[1], next_job[2], next_job[3]
-        nmid = next_job[4] if len(next_job) >= 5 else None
-        nsource = next_job[5] if len(next_job) >= 6 else "batch"
+        if isinstance(next_job, dict):
+            nbot = next_job.get("bot")
+            nchat = next_job.get("chat_id")
+            nbundles = next_job.get("bundles") or []
+            nuid = next_job.get("user_id")
+            nmid = next_job.get("queue_msg_id")
+            nsource = next_job.get("source") or "batch"
+            nuser = next_job.get("username") or ""
+        else:
+            nbot, nchat, nbundles, nuid = next_job[0], next_job[1], next_job[2], next_job[3]
+            nmid = next_job[4] if len(next_job) >= 5 else None
+            nsource = next_job[5] if len(next_job) >= 6 else "batch"
+            nuser = ""
         njob = _next_job_id()
         started_note = premium_info(
             "Queued bulk starting",
             [
                 "Job · " + h_code(njob),
+                "User · " + h_code(_uname(nuser, nuid)),
                 "Cookies · " + h_code(str(len(nbundles))),
                 "File · " + h_code(str(nsource)[:40]),
             ],
@@ -2420,13 +2467,13 @@ def run_bulk_job(bot, chat_id, bundles, user_id, source="batch", job_id=None):
         t = threading.Thread(
             target=run_bulk_job,
             args=(nbot, nchat, nbundles, nuid),
-            kwargs={"source": nsource, "job_id": njob},
+            kwargs={"source": nsource, "job_id": njob, "username": nuser},
         )
         t.daemon = True
         t.start()
 
 
-def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
+def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch", username=""):
     """Start bulk immediately if under parallel cap; otherwise queue."""
     need = len(bundles or [])
     source = (source or "batch")[:80]
@@ -2458,11 +2505,13 @@ def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
             return
 
     job_id = _next_job_id()
+    username = (username or "").strip().lstrip("@")
     start_now = False
     with BULK_LOCK:
         running = len(BULK_JOBS)
+        qlen_now = len(BULK_QUEUE)
         if running >= MAX_PARALLEL_BULKS:
-            item = [bot, chat_id, bundles, user_id, None, source]
+            item = _queue_item(bot, chat_id, bundles, user_id, username, source)
             BULK_QUEUE.append(item)
             pos = len(BULK_QUEUE)
             try:
@@ -2472,17 +2521,22 @@ def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
                     premium_info(
                         "Bulk queued",
                         [
+                            "Queue id · " + h_code(str(item.get("queue_id"))),
                             "Position · " + h_code(str(pos)),
                             "Cookies · " + h_code(str(need)),
                             "File · " + h_code(source),
-                            "Another bulk is running — this one starts when it finishes.",
-                            "Cancel · " + h_code("/cancel"),
+                            "User · " + h_code(_uname(username, user_id)),
+                            "Running now · " + h_code(str(running)) + " · already queued · " + h_code(str(pos - 1)),
+                            "Cancel this · " + h_code("/cancelq " + str(item.get("queue_id"))),
+                            "Cancel all yours · " + h_code("/cancel"),
                         ],
                     ),
                 )
-                item[4] = m.message_id if m else None
+                item["queue_msg_id"] = m.message_id if m else None
             except Exception:
                 pass
+            print("[*] bulk queued id={} pos={} user={} queue_len={}".format(
+                item.get("queue_id"), pos, user_id, pos))
             return
         start_now = True
 
@@ -2495,6 +2549,7 @@ def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
                     "Bulk started",
                     [
                         "Job · " + h_code(job_id),
+                        "User · " + h_code(_uname(username, user_id)),
                         "Cookies · " + h_code(str(need)),
                         "File · " + h_code(source),
                         "Send more files anytime — they queue and run one after another.",
@@ -2507,10 +2562,29 @@ def enqueue_bulk(bot, chat_id, bundles, user_id, source="batch"):
         t = threading.Thread(
             target=run_bulk_job,
             args=(bot, chat_id, bundles, user_id),
-            kwargs={"source": source, "job_id": job_id},
+            kwargs={"source": source, "job_id": job_id, "username": username},
         )
         t.daemon = True
         t.start()
+
+
+def _item_user_id(item):
+    if isinstance(item, dict):
+        return item.get("user_id")
+    if isinstance(item, (list, tuple)) and len(item) >= 4:
+        return item[3]
+    return None
+
+
+def _item_bot_chat_mid(item):
+    if isinstance(item, dict):
+        return item.get("bot"), item.get("chat_id"), item.get("queue_msg_id")
+    if isinstance(item, (list, tuple)):
+        bot = item[0] if len(item) > 0 else None
+        chat = item[1] if len(item) > 1 else None
+        mid = item[4] if len(item) > 4 else None
+        return bot, chat, mid
+    return None, None, None
 
 
 def cmd_cancel(update, context):
@@ -2525,9 +2599,9 @@ def cmd_cancel(update, context):
                 running_count += 1
         if running_count:
             BULK_CANCEL_USERS.add(uid)
-        mine_queue = [item for item in BULK_QUEUE if len(item) >= 4 and item[3] == uid]
+        mine_queue = [item for item in BULK_QUEUE if _item_user_id(item) == uid]
         if mine_queue:
-            BULK_QUEUE[:] = [item for item in BULK_QUEUE if not (len(item) >= 4 and item[3] == uid)]
+            BULK_QUEUE[:] = [item for item in BULK_QUEUE if _item_user_id(item) != uid]
 
     if not running_count and not mine_queue:
         tg_reply(
@@ -2537,9 +2611,9 @@ def cmd_cancel(update, context):
         return
 
     for item in mine_queue:
-        if len(item) < 5 or not item[4]:
+        qbot, qchat, qmid = _item_bot_chat_mid(item)
+        if not qbot or not qmid:
             continue
-        qbot, qchat, qmid = item[0], item[1], item[4]
         try:
             qbot.edit_message_text(
                 chat_id=qchat,
@@ -2562,6 +2636,147 @@ def cmd_cancel(update, context):
     if mine_queue:
         body.append("Removed " + h_code(str(len(mine_queue))) + " queued job(s).")
     tg_reply(update, premium_ok("Cancel received", body))
+
+
+def cmd_cancel_all(update, context):
+    """Admin: cancel every running + queued bulk for every user."""
+    if not is_admin(update.effective_user.id):
+        tg_reply(update, premium_err("Admin only", ["This action is restricted."]))
+        return
+    running_count = 0
+    removed_q = 0
+    notify = []  # (bot, chat_id)
+    with BULK_LOCK:
+        for job in list(BULK_JOBS.values()):
+            job["cancel"] = True
+            running_count += 1
+            BULK_CANCEL_USERS.add(job.get("user_id"))
+            if job.get("bot") and job.get("chat_id"):
+                notify.append((job.get("bot"), job.get("chat_id")))
+        removed_q = len(BULK_QUEUE)
+        for item in list(BULK_QUEUE):
+            qbot, qchat, qmid = _item_bot_chat_mid(item)
+            if qbot and qchat:
+                notify.append((qbot, qchat))
+            if qbot and qmid:
+                try:
+                    qbot.edit_message_text(
+                        chat_id=qchat,
+                        message_id=qmid,
+                        text=premium_warn("Queued bulk cancelled by admin", ["All queues cleared."]),
+                        parse_mode=PARSE_HTML,
+                        disable_web_page_preview=True,
+                    )
+                except Exception:
+                    pass
+        BULK_QUEUE[:] = []
+
+    seen = set()
+    for bot, chat in notify:
+        key = (id(bot), chat)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            tg_send(
+                bot,
+                chat,
+                premium_warn(
+                    "Bulk cancelled by admin",
+                    ["All running/queued bulks were stopped.", "Partial reports still ship for running jobs."],
+                ),
+            )
+        except Exception:
+            pass
+
+    tg_reply(
+        update,
+        premium_ok(
+            "Cancel all bulk",
+            [
+                "Running marked stop · " + h_code(str(running_count)),
+                "Queue cleared · " + h_code(str(removed_q)),
+            ],
+        ),
+        reply_markup=main_keyboard(update.effective_user.id),
+    )
+
+
+def cmd_cancel_queue(update, context):
+    """Cancel one queued job by queue_id (user owns it, or admin any)."""
+    uid = update.effective_user.id
+    args = context.args if context.args else []
+    if not args:
+        tg_reply(
+            update,
+            premium_info(
+                "Cancel one queue",
+                [
+                    h_code("/cancelq <queue_id>"),
+                    "Example · " + h_code("/cancelq Q3"),
+                    "See id on the queued message or Live Bulks board.",
+                ],
+            ),
+        )
+        return
+    qid = str(args[0]).strip().upper()
+    if not qid.startswith("Q"):
+        qid = "Q" + qid
+    removed = None
+    with BULK_LOCK:
+        kept = []
+        for item in BULK_QUEUE:
+            item_qid = None
+            if isinstance(item, dict):
+                item_qid = str(item.get("queue_id") or "").upper()
+            if item_qid == qid:
+                owner = _item_user_id(item)
+                if owner == uid or is_admin(uid):
+                    removed = item
+                    continue
+            kept.append(item)
+        BULK_QUEUE[:] = kept
+
+    if not removed:
+        tg_reply(
+            update,
+            premium_err(
+                "Queue not found",
+                [
+                    "queue_id · " + h_code(qid),
+                    "Not in queue, or not yours.",
+                ],
+            ),
+        )
+        return
+
+    qbot, qchat, qmid = _item_bot_chat_mid(removed)
+    if qbot and qmid:
+        try:
+            qbot.edit_message_text(
+                chat_id=qchat,
+                message_id=qmid,
+                text=premium_warn("Queued bulk cancelled", ["queue_id · " + h_code(qid)]),
+                parse_mode=PARSE_HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+    try:
+        _notify_queue_positions()
+    except Exception:
+        pass
+    tg_reply(
+        update,
+        premium_ok(
+            "Queue cancelled",
+            [
+                "queue_id · " + h_code(qid),
+                "User · " + h_code(_uname(removed.get("username") if isinstance(removed, dict) else "", _item_user_id(removed))),
+                "File · " + h_code(str((removed.get("source") if isinstance(removed, dict) else "") or "")[:40]),
+            ],
+        ),
+    )
 
 
 def _fmt_elapsed(seconds):
@@ -2589,15 +2804,29 @@ def cmd_live_bulks(update, context):
         jobs = list(BULK_JOBS.values())
         queue_snap = list(BULK_QUEUE)
         cancelling = set(BULK_CANCEL_USERS)
+        qlen = len(BULK_QUEUE)
+        running_n = len(BULK_JOBS)
+    body.append(
+        h_bold("SUMMARY")
+        + " · running "
+        + h_code(str(running_n))
+        + "/"
+        + h_code(str(MAX_PARALLEL_BULKS))
+        + " · queue "
+        + h_code(str(qlen))
+    )
+    body.append("")
     if jobs:
         body.append(h_bold("RUNNING") + " · " + h_code(str(len(jobs))) + " / " + h_code(str(MAX_PARALLEL_BULKS)))
         for job in jobs:
             uid = job.get("user_id")
+            uname = _uname(job.get("username"), uid)
             flag = " · cancel pending" if uid in cancelling or job.get("cancel") else ""
             elapsed = _fmt_elapsed(now - job.get("start", now))
             body.append(
-                "· {} user {} · {}/{} · {}{}".format(
+                "· {} · {} · id {} · {}/{} · {}{}".format(
                     h_code(str(job.get("job_id"))),
+                    h_code(uname),
                     h_code(str(uid)),
                     h_code(str(job.get("done", 0))),
                     h_code(str(job.get("total", 0))),
@@ -2612,28 +2841,63 @@ def cmd_live_bulks(update, context):
     else:
         body.append(h_bold("RUNNING") + " · none")
         body.append("")
+    # Always print queue length even when empty so board never lies
+    body.append(h_bold("QUEUE") + " · " + h_code(str(qlen)))
     if queue_snap:
-        body.append(h_bold("QUEUE") + " · " + h_code(str(len(queue_snap))))
         for i, item in enumerate(queue_snap, 1):
-            qchat = item[1] if len(item) > 1 else "?"
-            quid = item[3] if len(item) > 3 else "?"
-            qn = len(item[2]) if len(item) > 2 and item[2] is not None else "?"
-            qsrc = item[5] if len(item) > 5 else ""
+            if isinstance(item, dict):
+                quid = item.get("user_id")
+                uname = _uname(item.get("username"), quid)
+                qn = len(item.get("bundles") or [])
+                qsrc = item.get("source") or ""
+                qid = item.get("queue_id") or "?"
+                qchat = item.get("chat_id")
+            else:
+                qchat = item[1] if len(item) > 1 else "?"
+                quid = item[3] if len(item) > 3 else "?"
+                qn = len(item[2]) if len(item) > 2 and item[2] is not None else "?"
+                qsrc = item[5] if len(item) > 5 else ""
+                qid = "?"
+                uname = str(quid)
             body.append(
-                "#{}. user {} · chat {} · cookies {} · {}".format(
-                    i, h_code(str(quid)), h_code(str(qchat)), h_code(str(qn)), h_code(str(qsrc)[:24])
+                "#{}. {} · {} · id {} · cookies {} · chat {} · file {}".format(
+                    i,
+                    h_code(str(qid)),
+                    h_code(uname),
+                    h_code(str(quid)),
+                    h_code(str(qn)),
+                    h_code(str(qchat)),
+                    h_code(str(qsrc)[:24]),
                 )
             )
+            body.append("  cancel · " + h_code("/cancelq " + str(qid)))
         body.append("")
     else:
-        body.append(h_bold("QUEUE") + " · empty")
+        body.append(h_i("empty"))
         body.append("")
-    body.append("Force cancel · " + h_code("/forcecancel <user_id>"))
-    body.append(h_i("Target user is notified. Partial reports still ship."))
+    body.append("Cancel all · " + h_code("/cancelall"))
+    body.append("Force user · " + h_code("/forcecancel <user_id>"))
+    body.append(h_i("Buttons below cancel all or one queue id."))
+
+    # Inline: Cancel ALL + one button per queued item
+    rows = [[InlineKeyboardButton("🛑 Cancel ALL bulk", callback_data="bulk:cancelall")]]
+    for item in queue_snap:
+        if not isinstance(item, dict):
+            continue
+        qid = str(item.get("queue_id") or "")
+        if not qid:
+            continue
+        label = "❌ Cancel {} · {}".format(qid, _uname(item.get("username"), item.get("user_id")))
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append([InlineKeyboardButton(label, callback_data="bulk:cancelq:" + qid)])
+    rows.append([InlineKeyboardButton("🔄 Refresh board", callback_data="bulk:refresh")])
+    markup = InlineKeyboardMarkup(rows)
+
     tg_reply(
         update,
         premium_info("Live bulk board", body),
-        reply_markup=main_keyboard(update.effective_user.id),
+        reply_markup=markup,
     )
 
 
@@ -2674,16 +2938,17 @@ def cmd_forcecancel(update, context):
             BULK_CANCEL_USERS.add(target)
         kept = []
         for item in BULK_QUEUE:
-            if len(item) >= 4 and item[3] == target:
+            if _item_user_id(item) == target:
                 removed_q += 1
-                if notify_bot is None:
-                    notify_bot = item[0]
-                    notify_chat = item[1]
-                if len(item) >= 5 and item[4]:
+                qbot, qchat, qmid = _item_bot_chat_mid(item)
+                if notify_bot is None and qbot is not None:
+                    notify_bot = qbot
+                    notify_chat = qchat
+                if qbot and qmid:
                     try:
-                        item[0].edit_message_text(
-                            chat_id=item[1],
-                            message_id=item[4],
+                        qbot.edit_message_text(
+                            chat_id=qchat,
+                            message_id=qmid,
                             text=premium_warn(
                                 "Queued bulk cancelled by admin",
                                 ["Your place in queue was removed."],
@@ -2856,6 +3121,7 @@ def handle_document(update, context):
             bundles,
             update.effective_user.id,
             source=src_name,
+            username=(update.effective_user.username or ""),
         )
         return
 
@@ -2916,6 +3182,14 @@ def handle_text(update, context):
         return cmd_bulk(update, context)
     if norm in ("cancel bulk", "/cancel", "cancel") or low.endswith("cancel bulk"):
         return cmd_cancel(update, context)
+    if norm in ("cancel all bulk", "cancelall", "/cancelall") or low.endswith("cancel all bulk"):
+        return cmd_cancel_all(update, context)
+    if norm.startswith("cancelq") or norm.startswith("/cancelq") or low.startswith("/cancelq"):
+        # parse "/cancelq Q3" from free text
+        parts = text_data.split()
+        if len(parts) >= 2 and context is not None:
+            context.args = [parts[1]]
+        return cmd_cancel_queue(update, context)
     if norm in ("status", "/status") or low.endswith("status"):
         return status(update, context)
     if norm in ("my credits", "credits", "/credits") or low.endswith("my credits"):
@@ -2990,11 +3264,66 @@ def handle_text(update, context):
             bundles,
             update.effective_user.id,
             source="paste",
+            username=(update.effective_user.username or ""),
         )
         return
 
     USER_MODE[uid] = None
     run_single(update, context, text_data)
+
+
+
+def on_bulk_callback(update, context):
+    """Inline buttons from Live bulk board."""
+    query = update.callback_query
+    if not query:
+        return
+    try:
+        query.answer()
+    except Exception:
+        pass
+    uid = query.from_user.id if query.from_user else None
+    if not uid or not is_admin(uid):
+        try:
+            query.edit_message_text(
+                text=premium_err("Admin only", ["This board is restricted."]),
+                parse_mode=PARSE_HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+        return
+    data = (query.data or "").strip()
+    # Fake an update-like object for command reuse is messy; call logic directly
+    class _U(object):
+        pass
+    fake = _U()
+    fake.effective_user = query.from_user
+    fake.effective_chat = query.message.chat if query.message else None
+    fake.message = query.message
+
+    if data == "bulk:cancelall":
+        cmd_cancel_all(fake, context)
+        try:
+            cmd_live_bulks(fake, context)
+        except Exception:
+            pass
+        return
+    if data == "bulk:refresh":
+        try:
+            cmd_live_bulks(fake, context)
+        except Exception:
+            pass
+        return
+    if data.startswith("bulk:cancelq:"):
+        qid = data.split(":", 2)[-1]
+        context.args = [qid]
+        cmd_cancel_queue(fake, context)
+        try:
+            cmd_live_bulks(fake, context)
+        except Exception:
+            pass
+        return
 
 
 def main():
@@ -3065,6 +3394,9 @@ def main():
     dp.add_handler(CommandHandler("bulks", cmd_live_bulks))
     dp.add_handler(CommandHandler("livebulks", cmd_live_bulks))
     dp.add_handler(CommandHandler("forcecancel", cmd_forcecancel))
+    dp.add_handler(CommandHandler("cancelall", cmd_cancel_all))
+    dp.add_handler(CommandHandler("cancelq", cmd_cancel_queue))
+    dp.add_handler(CallbackQueryHandler(on_bulk_callback, pattern=r"^bulk:"))
     dp.add_handler(MessageHandler(Filters.document, handle_document))
     dp.add_handler(MessageHandler(Filters.text & ~Filters.command, handle_text))
 
