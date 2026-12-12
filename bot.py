@@ -1415,14 +1415,12 @@ def run_single(update, context, data):
         return
         
     bal_s = "∞" if is_admin(uid) else str(bal)
-    
     status_msg = tg_reply(update, ui.single_check_loading(bal_s, 0))
 
     def edit_func(new_text):
         tg_edit(status_msg, new_text)
 
-    # Start the background animation thread from UI
-    ui.animated_loading_bar(
+    stop_anim = ui.animated_loading_bar(
         edit_func,
         lambda pct: ui.single_check_loading(bal_s, pct),
         duration_steps=8
@@ -1431,11 +1429,14 @@ def run_single(update, context, data):
     cookies = data if isinstance(data, list) else load_cookies(data)
     if not cookies:
         if not is_admin(uid): add_credits(uid, 1)
+        stop_anim.set()
         try: tg_edit(status_msg, ui.single_parse_failed())
         except Exception: pass
         return
         
     result = check_single_cookie(cookies)
+    
+    stop_anim.set()
     reply_result(status_msg, result, update, context)
 
 def _next_job_id():
@@ -1928,10 +1929,17 @@ def handle_document(update, context):
     
     def edit_func(new_text):
         tg_edit(status_msg, new_text)
-    ui.animated_loading_bar(edit_func, lambda pct: ui.single_check_loading("∞" if is_admin(uid) else str(bal), pct), duration_steps=8)
+        
+    stop_anim = ui.animated_loading_bar(
+        edit_func, 
+        lambda pct: ui.single_check_loading("∞" if is_admin(uid) else str(bal), pct), 
+        duration_steps=8
+    )
     
     result = check_single_cookie(bundles[0])
+    stop_anim.set()
     reply_result(status_msg, result, update, context)
+    
     if len(bundles) > 1:
         tg_reply(update, ui.info_card("Note", ["File had " + ui.code(str(len(bundles))) + " cookies.", "Single Check used the first.", "Use Bulk Check for all."]), reply_markup=main_keyboard(uid))
 
