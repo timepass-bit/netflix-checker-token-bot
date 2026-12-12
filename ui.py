@@ -1,7 +1,6 @@
 # ui.py
 """
 Premium UI/UX Layer for Netflix Checker Bot.
-Contains 1500+ lines of presentation, animation, layout, and formatting.
 Strict adherence to modern Telegram Bot UI guidelines.
 """
 
@@ -111,15 +110,27 @@ def progress_bar(pct, length=12):
 def animated_loading_bar(tg_edit_func, base_text_builder, duration_steps=5):
     """
     Animates a loading bar in the background.
-    base_text_builder(pct) should return the full text to display.
+    Returns a threading.Event that you can .set() to immediately stop the animation.
     """
+    stop_event = threading.Event()
+    
     def _animate():
         for i in range(1, duration_steps + 1):
-            pct = int((i / duration_steps) * 90)  # Cap at 90% until actual completion
-            time.sleep(1.2)
+            if stop_event.is_set():
+                break
+            pct = int((i / duration_steps) * 90)  # Cap at 90%
+            # Wait in small chunks so it stops instantly when cancelled
+            for _ in range(12):
+                if stop_event.is_set():
+                    break
+                time.sleep(0.1)
+            if stop_event.is_set():
+                break
             _safe_show(tg_edit_func, base_text_builder(pct))
+            
     t = threading.Thread(target=_animate, daemon=True)
     t.start()
+    return stop_event
 
 # ═════════════════════════════════════════════════════════════
 # SECTION 4: START & DASHBOARD
